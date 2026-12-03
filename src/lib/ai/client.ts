@@ -119,8 +119,23 @@ async function streamStructured<S extends z.ZodType>(
     stream.on("text", (delta) => scan(delta));
   }
   const response = await stream.finalMessage();
+  return finishStructured(args, response, json, prior);
+}
+
+/**
+ * Checks, meters and parses a finished response: region, usage, stop reason, then
+ * the answer itself (validated, and repaired if it is not valid JSON). Shared by
+ * streamed calls and the Message Batches API.
+ */
+async function finishStructured<S extends z.ZodType>(
+  args: Parameters<typeof structuredCall<S>>[0],
+  response: Anthropic.Beta.BetaMessage,
+  json: boolean,
+  prior: string | null,
+  opts: { batch?: boolean } = {},
+): Promise<{ data: z.infer<S>; usage: Anthropic.Beta.BetaUsage; model: string }> {
   checkRegion(response.usage, args.step);
-  recordUsage(response.model, response.usage, args.step);
+  recordUsage(response.model, response.usage, args.step, opts);
   void recordCreditOk().catch(() => {});
   if (response.stop_reason === "refusal") {
     throw new Error("The model declined to analyse these materials. Review the documents and try again.");
@@ -131,7 +146,8 @@ async function streamStructured<S extends z.ZodType>(
   const written = textOf(response.content);
   let text = prior ? prior + written : written;
   let raw: z.infer<S>;
-  if (!json && response.parsed_output) raw = response.parsed_output as z.infer<S>;
+  const parsed = (response as { parsed_output?: unknown }).parsed_output;
+  if (!json && parsed) raw = parsed as z.infer<S>;
   else if (prior && !tryParse(args.schema, text) && tryParse(args.schema, written)) {
     // The model started over instead of continuing: its own answer is complete.
     text = written;
@@ -150,6 +166,34 @@ async function streamStructured<S extends z.ZodType>(
   return { data, usage: response.usage, model: response.model };
 }
 
+
+// ─── Message Batches (accuracy tests) ───────────────────────────────────────
+
+export type StructuredArgs<S extends z.ZodType> = Parameters<typeof structuredCall<S>>[0];
+
+/**
+ * The request a structured call would make, for the Message Batches API: half price,
+ * results within 24 hours, no streaming. Uses the same constrained output format as a
+ * live call (validated and repaired here), without the server-side fallback, which
+ * batches do not accept.
+ */
+export function batchParams<S extends z.ZodType>(args: StructuredArgs<S>): Anthropic.Beta.Messages.BatchCreateParams.Request["params"] {
+  return {
+    model: args.tier === "fast" ? env.anthropicFastModel : env.anthropicModel,
+    max_tokens: args.maxTokens ?? 64000,
+    thinking: { type: "adaptive" },
+    // Constrained structured output, as in a live call; the parser still repairs and validates.
+    output_config: { effort: args.effort, format: betaZodOutputFormat(args.schema) },
+    inference_geo: INFERENCE_GEO,
+    ...(args.system ? { system: args.system } : {}),
+    messages: [{ role: "user", content: args.content }],
+  };
+}
+
+/** Parses one batch result the way a live call would be parsed (billed at the batch rate). */
+export function parseBatchMessage<S extends z.ZodType>(args: StructuredArgs<S>, message: Anthropic.Beta.BetaMessage) {
+  return finishStructured(args, message, true, null, { batch: true });
+}
 
 /** The parsed answer, or null if it isn't valid. */
 function tryParse<S extends z.ZodType>(schema: S, text: string): z.infer<S> | null {

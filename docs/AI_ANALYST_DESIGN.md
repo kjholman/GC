@@ -13,6 +13,12 @@ Configuration (`.env`):
 - `ANTHROPIC_MODEL`, `ANTHROPIC_FAST_MODEL`: the two models.
 - `ANALYSIS_EFFORT`: reasoning effort for the memo (`low` to `max`, default `medium`). Other steps set their own effort.
 - `ENABLE_WEB_RESEARCH`: turns the web research and competitor sweep on or off.
+- `WEB_RESEARCH_BLOCKED_DOMAINS`: comma-separated sites the web research never uses. Unset, a default list of user-generated and low-quality sites applies (see "Web research: limits and source quality"); set it to an empty string to block nothing.
+- `REGISTRY_LOOKUPS`: `false` switches off the direct ClinicalTrials.gov, openFDA and PubMed lookups (default on).
+- `VOYAGE_API_KEY`, `EMBEDDING_MODEL` (default `voyage-3.5`), `VOYAGE_BASE_URL`: optional embeddings for precedent retrieval (see "Retrieval"). Off unless the key is set.
+- `BATCH_POLL_MS`: how often a batch accuracy test checks for results (default 60000).
+
+Model IDs must be pinned versions. GAIA warns on the Training Studio if a model ID contains "latest" or "preview", because a model that changes underneath the firm invalidates every accuracy test.
 
 ## Request settings (`src/lib/ai/client.ts`)
 
@@ -21,18 +27,21 @@ Configuration (`.env`):
 - Smaller steps use strict structured output (`output_config.format`, built from the Zod schemas in `src/lib/ai/schema.ts`). The memo schema is too large for strict mode, so the memo is requested as JSON, parsed leniently, validated against the schema, and repaired by a low-effort Sonnet call if malformed.
 - Server-side refusal fallback (`fallbacks: "default"`, beta `server-side-fallback-2026-07-01`): if a safety classifier declines a request, Anthropic re-runs it on its recommended fallback model within the same call.
 - Every string the model returns passes through the house-style sanitiser (`src/lib/ai/style.ts`).
+- **Message Batches** (accuracy tests only, optional). The same structured requests go through `POST /v1/messages/batches` at half price, with results within 24 hours. Batch requests use the same constrained output format, are parsed and repaired the same way, and are billed at the batch rate in the cost reports. They cannot use the server-side fallback, so a refused request is recorded as an error on that deal.
 
 ## Pipeline (`src/lib/ai/analyst.ts`)
 
-1. **Prepare the files** (`src/lib/ai/files.ts`). Word, PowerPoint (with speaker notes) and Excel (with formulas) become text on the server. PDFs and images are sent inline until a request's files reach 12 MB; beyond that they go through Anthropic's Files API with a 24-hour expiry and are deleted when the analysis finishes. PDFs over 600 pages are read as text. The document budget is about 650,000 tokens; lower-priority files are read as text or excerpted first, and the memo says which files were not read in full.
+1. **Prepare the files** (`src/lib/ai/files.ts`, `src/lib/ai/extract.ts`). Word, PowerPoint and Excel become text on the server, keeping their structure: Word and PowerPoint tables become Markdown tables in document order; PowerPoint charts are read from their embedded chart data (chart type, title, each series with its categories and values), so the numbers behind a chart are not lost; speaker notes are kept; spreadsheets become one table per sheet with row numbers and column letters, cell values formatted as shown (percentages, currency), formulas next to their results, merged ranges listed and hidden sheets marked, and sheets over 1,500 rows summarised. PDFs and images are sent inline until a request's files reach 12 MB; beyond that they go through Anthropic's Files API with a 24-hour expiry and are deleted when the analysis finishes. PDFs over 600 pages are read as text. The document budget is about 650,000 tokens; lower-priority files are read as text or excerpted first, and the memo says which files were not read in full.
 2. **Profile and dossier** (Sonnet, effort low). Company name, sector, modality, indication, tags, website, and a 500 to 900 word factual dossier. Stored on the deal and reused until the set of files changes.
-3. **Precedents** (`src/lib/training/retrieval.ts`, no model call). The most similar past Genesys decisions and partner-endorsed example memos, each with a readable reason for the match.
-4. **Web research** (Sonnet, effort medium, in parallel). Five passes, each given the dossier rather than the files: science and regulatory; founders and management (public professional information only); intellectual property; market and epidemiology; company track record. Each pass may make up to 8 searches and 5 page reads (8,000 tokens per page).
-5. **Competitor sweep** (Sonnet, with the dossier). Up to 15 searches and 8 page reads covering companies doing the same thing, their funding rounds, investors and outcomes, then a strict extraction into a table. Companies whose sources are not in the research notes are dropped. Research and the sweep are stored on the deal and reused on later versions for up to 30 days.
-6. **Memo** (Opus, effort `ANALYSIS_EFFORT`, up to 64,000 output tokens). The full memo plus an evidence ledger tying each claim to a source.
-7. **Fact-check and correction** (`src/lib/ai/verify.ts`). Code-level checks, then an independent Opus review. Serious issues trigger one rewrite and a second check (see below).
-8. **Human sign-off.** A partner reviews and signs off. The founder email stays locked until they do.
-9. **Later versions.** New materials, or a re-run with a reason, create a new version that sees every document received and a digest of the previous memo, and records what changed.
+3. **Precedents** (`src/lib/training/retrieval.ts`, no model call). The most similar past Genesys decisions (from the Training Studio archive and from deals decided on this platform) and partner-endorsed example memos, each with a readable reason for the match. See "Retrieval".
+4. **Registry lookups** (`src/lib/ai/registry.ts`, no model call). Code queries ClinicalTrials.gov (the company's own trials, and active industry trials in its indication), openFDA (approved drug labels for the indication, or 510(k) clearances for devices) and PubMed (papers naming the company, recent reviews of the indication). Only the company name, indication and modality are sent. Each item carries its registry URL; the block is given to the research passes to build on and to the memo and fact-check as a primary source. Each lookup is capped at 15 seconds and a registry that fails is named and skipped; the analysis carries on with web research. Results are reused for 30 days.
+5. **Web research** (Sonnet, effort medium, in parallel). Five passes, each given the dossier rather than the files: science and regulatory; founders and management (public professional information only); intellectual property; market and epidemiology; company track record. Each pass may make up to 8 searches and 5 page reads (8,000 tokens per page).
+6. **Competitor sweep** (Sonnet, with the dossier). Up to 15 searches and 8 page reads covering companies doing the same thing, their funding rounds, investors and outcomes, then a strict extraction into a table. Companies whose sources are not in the research notes are dropped. Research and the sweep are stored on the deal and reused on later versions for up to 30 days.
+7. **Memo** (Opus, effort `ANALYSIS_EFFORT`, up to 64,000 output tokens). The full memo plus an evidence ledger tying each claim to a source. Each scorecard score carries a confidence (high, medium or low) and the evidence IDs it rests on.
+8. **Fact-check and correction** (`src/lib/ai/verify.ts`). Code-level checks, then an independent Opus review. Serious issues trigger one rewrite and a second check (see below).
+9. **Quality checks in code.** Source quality (share of web sources that are primary or established, research areas resting only on weak sources, key claims sourced only to weak sites) and the evidence behind each score (strong, moderate or thin; a high-confidence score on thin evidence is flagged) are computed and stored. Weak spots become open gaps for the team.
+10. **Human sign-off.** A partner reviews and signs off. The founder email stays locked until they do.
+11. **Later versions.** New materials, or a re-run with a reason, create a new version that sees every document received and a digest of the previous memo, and records what changed.
 
 ## Context management: what the model receives
 
@@ -53,7 +62,11 @@ Each request carries only what that step needs. What is tailored to the deal is 
 
 The firm context is built by `buildFirmContext()` with the deal's profile as its focus. Without a focus (the Firm settings page, accuracy tests) it includes everything, subject to the same size budget.
 
-**Prompt caching.** Only the fixed instructions are cached. A cache write costs more than ordinary input (1.25x for 5 minutes, 2x for 1 hour) and a cache read a tenth. Each set of files and each deal's firm context is used at most once per analysis (the memo and the fact-check send different instructions ahead of the files, so they cannot share a cache entry), so caching them would raise the cost.
+**Prompt caching.** A cache write costs more than ordinary input (1.25x for 5 minutes, 2x for 1 hour) and a cache read a small fraction. GAIA caches only where a cached prefix is read again:
+- The fixed instructions, in every memo and fact-check request (1 hour).
+- Web research turns, with automatic caching: each search or page read inside a research request re-reads everything before it, so the growing conversation is cached as it goes.
+- Accuracy tests: the firm context (the same for every replayed deal in a test) and, when a deal is screened more than once, its documents (1 hour), so repeats cost much less than the first screening.
+In a live analysis, each set of files and each deal's firm context is used at most once (the memo and the fact-check send different instructions ahead of the files), so caching them there would raise the cost.
 
 **Removed files.** When a file is removed from a deal, the deal's dossier and stored research are cleared, earlier versions are not passed on, and a paused analysis drops work saved while the file was there. The next analysis rebuilds everything from the remaining files.
 
@@ -70,6 +83,8 @@ No single safeguard is trusted on its own.
 | Code-level checks | People profiled must be named in the materials or research. Patent numbers must appear in a source. Market sizing must be arithmetically consistent. Quotes are matched against the document text and the research (exactly, or at least 85% of 6-word runs). URLs must come from the research. Cited Genesys companies must exist in the firm's records. Decision, scores and scenarios must agree with the decision rules. The founder email must not reveal scores or mention AI. |
 | Independent fact-check | A separate Opus pass compares every claim and information request against the sources and judges whether the decision follows from the verified evidence. |
 | Automatic correction | If serious issues are found, the memo is rewritten once with the exact corrections required, then checked again. Remaining issues are shown on the memo. |
+| Source tiers | Research is told to prefer primary sources (regulators, registries, journals, filings), then established press, and to label anything else as weakly sourced. Code classifies every cited URL by tier, shows the mix on the deal's Research tab, and turns decision-relevant claims resting only on weak sources into open gaps. |
+| Evidence behind each score | Code counts the independent sources behind each score. A high-confidence score with thin evidence is flagged on the scorecard and raised as a gap. |
 | Human sign-off | The verification report is shown above the memo. A partner signs off, with a note if issues remain, before the founder email can be used. Sign-offs are audit-logged. |
 
 ## House writing standard
@@ -91,10 +106,60 @@ Claude is not fine-tuned. Firm-specific expertise comes from context, managed in
 6. **Past deals** (Training Studio). Past decisions with rationale, outcome and original decks, retrieved as precedent.
 7. **Example memos.** Partner-corrected memos, endorsed as the standard to follow.
 8. **Partner feedback.** Reviews of each memo become lessons applied to later analyses; recurring patterns are drafted into suggested principles.
-9. **Accuracy tests.** Replay the analyst on past decks (profile and memo steps, without web research) and report agreement with the real decisions, missed winners, false advances, bias and per-sector accuracy.
-10. **Dataset export** (JSONL), for evaluating or training a separate model later.
+9. **Accuracy tests.** See "Evaluation and operating controls".
+10. **Track record.** See "Outcomes loop".
+11. **Dataset export** (JSONL), for evaluating or training a separate model later.
 
 The full instructions and the current firm context can be read under Training Studio → Firm settings.
+
+## Web research: limits and source quality
+
+Web research uses Anthropic's server-side web search and web fetch tools (`web_search_20260209`, `web_fetch_20260209`, with dynamic filtering), on the research model. What constrains it:
+
+| Limit | Setting |
+|---|---|
+| Searches per request | 8 per research pass (five passes), 15 for the competitor sweep, 3 for finding a company's website |
+| Pages read per request | 5 per research pass, 8 for the competitor sweep, none for the website lookup |
+| Page length | 8,000 tokens per page read; longer pages are cut |
+| Continuations | A request that reaches the tool loop's own limit (`pause_turn`) is continued, up to 6 times |
+| Blocked sites | Never searched or read: quora.com, pinterest.com, facebook.com, instagram.com, tiktok.com, answers.com, scribd.com, coursehero.com, chegg.com, brainly.com, slideshare.net (override with `WEB_RESEARCH_BLOCKED_DOMAINS`) |
+| What is sent | The company dossier and the research question, never the uploaded files |
+| Founders | Public professional information only |
+| Reuse | Research and the competitor sweep are reused on later versions for 30 days |
+| Accuracy tests | No web research, because it would reveal what happened after the decision |
+| Location | Model processing in the US (`inference_geo: "us"`); Anthropic does not state where the searches themselves run |
+
+What it cannot do: read pages behind a login or paywall (most journal full texts, PitchBook, Crunchbase Pro, BioCentury), run code against a database, or see anything not public. The registry lookups fill the most important of these gaps with direct primary-source data.
+
+Source tiers (`src/lib/ai/sources.ts`): tier 1 is regulators, registries, patent offices, journals and PubMed, securities filings and government grant records; tier 2 is established trade and business press and the company's own site; tier 3 is everything else. The Research tab shows the mix and lists claims to confirm from a primary source.
+
+## Retrieval
+
+Precedents are chosen by code, not by the model, so every match comes with a readable reason. A candidate's score combines:
+- Label similarity: sector, modality, indication, stage and themes, with synonyms.
+- Description similarity: TF-IDF over the deal summaries, with a minimum number of shared distinctive terms, so "NLRP3 inhibitor for heart failure" finds other inflammasome programmes even when the labels differ.
+- Meaning (optional): if `VOYAGE_API_KEY` is set, embeddings of each deal's profile and summary are stored (Postgres, one vector per record, refreshed on start-up and after each analysis) and cosine similarity is added. This sends company profiles to a second processor (Voyage AI), so it is off by default.
+
+Candidates are past deals in the Training Studio, deals decided on this platform (with GAIA's own call at the time), portfolio companies and example memos. In accuracy tests only decisions made before the replayed deal are eligible. The retrieval version (`r2`) is part of the configuration (see below).
+
+## Outcomes loop
+
+Partners record each deal's final decision (invested, passed, lost, withdrawn) with a note, and later the company's outcome (for example acquired, IPO, wound down). This closes the loop:
+- **Track record** (Training Studio → Track record): GAIA's call against the firm's decision on every decided deal; how often they agree; whether GAIA leans optimistic or pessimistic; and, where outcomes are known, later successes GAIA would have declined and failures it backed.
+- **In every analysis:** the firm context includes GAIA's own record, with the decided deals most like this one where its call differed from the firm's or from what happened.
+- **As precedents:** decided deals join retrieval automatically.
+
+## Evaluation and operating controls
+
+**Accuracy tests** (Training Studio → Accuracy tests, `src/lib/training/engine.ts`). GAIA re-screens past deals from their original decks, without web research and without any information from after the decision, and compares its calls with what the firm decided. The sample is balanced across invested, passed after diligence and declined. Options:
+- **Repeats** (1 to 3 screenings per deal) measure consistency: how often the call flips between runs, and how far the overall and per-dimension scores move. Deals whose call flips or whose score moves 15 points or more are listed.
+- **Memo grading** on the partners' rubric (right call, found the key risk, sound reasoning, specific to this deal, useful for the decision; 1 to 5 each, with anchors). An independent grader scores each replayed memo against the real decision and outcome.
+- **Batch processing** at half price.
+Each test reports agreement, AUC (how well the score separates deals the firm pursued from those it declined), bias, per-sector agreement, missed winners, false advances, consistency, rubric grades and actual cost, with changes against the previous test. A running test can be stopped; batch tests survive a restart.
+
+**Grader calibration.** Partners can grade any memo on the same rubric from the deal page. The Training Studio compares the grader's scores with the partners' on the same memos (mean difference, share within one point, correlation per criterion). The grader is shown as trusted once at least 10 memos have been graded by both and at least 80% of scores are within one point. Until then, its grades are indicative.
+
+**Versioning.** Every prompt, the fact-check, the grader, the rubric, the source guidance and the output schemas are hashed into a prompt version (for example `pa80478de`). The prompt version, both model IDs, the effort level and the retrieval version make up the configuration key. Each analysis and each accuracy test stores both. The Training Studio shows the configuration in use and whether an accuracy test has validated it; any change to models, prompts or retrieval is a new configuration that should be tested before it is relied on. A configuration whose agreement is more than 5 points below the previous one is flagged.
 
 ## Reliability
 
@@ -115,6 +180,9 @@ The full instructions and the current firm context can be read under Training St
 - **Processing location: United States only** (`src/lib/ai/region.ts`). Every request to the Messages API sets `inference_geo: "us"`, so the model runs only on Anthropic's US infrastructure. Anthropic offers only "us" and "global"; there is no Canadian option. Each response reports where it ran (`usage.inference_geo`), and anything other than "us" stops the work. US-only processing costs 1.1 times the standard rate, which cost reports and estimates include.
 - **Storage location.** Files sent through the Files API, and code execution used by web research, follow the Anthropic workspace's "workspace geo", which is set when the workspace is created and is currently always "us". In the Anthropic Console (Settings → Data residency), the workspace behind GAIA's API key should allow only the "us" inference geo and default to it, so that any request without it is refused.
 - Web search and web fetch send search queries and fetch public pages on GAIA's behalf; the documents themselves are not sent to search providers. Anthropic's data residency page does not state where those searches run.
+- Registry lookups send only the company name, indication and modality to ClinicalTrials.gov, openFDA and PubMed (all US government services).
+- Batch accuracy tests: batch results are kept by Anthropic for 29 days. Files uploaded for a batch expire after 48 hours and are deleted when the test finishes.
+- Embeddings, if switched on, send each deal's profile and summary (not its documents) to Voyage AI.
 
 ## Cost
 

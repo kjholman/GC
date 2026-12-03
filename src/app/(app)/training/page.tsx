@@ -3,6 +3,7 @@ import { db } from "@/lib/db";
 import type { BacktestMetrics } from "@/lib/training/engine";
 import { Button, Card, SectionTitle, cx, fmtDate } from "@/components/ui";
 import { FIRM_SETTINGS } from "@/lib/training/settings";
+import { EvaluationStatus } from "./EvaluationStatus";
 
 
 export default async function TrainingOverview() {
@@ -40,6 +41,7 @@ export default async function TrainingOverview() {
 
   return (
     <div className="space-y-8">
+      <EvaluationStatus />
       <div className="grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,1fr)_360px]">
         <Card>
           <SectionTitle eyebrow="Judgement" title="How often it agrees with Genesys" />

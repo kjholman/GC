@@ -229,6 +229,13 @@ The anchors are calibrated to the decks Genesys receives. 5 is a typical inbound
 
 The overall score is your weighted judgement, not an average. At Genesys' stage, Science and Strategic Fit carry the most weight. Never let a strong market slide offset weak science.
 
+**Scoring consistently.** The same deck must always get the same scores. For each dimension:
+- Find the anchor band the evidence supports, then place the score within it. Do not start from 5 and adjust.
+- Score what the evidence shows today, not what the company says it will show.
+- When the evidence is missing, score the dimension on what is known and set its confidence to LOW. Missing information is a gap to close, not a reason to score low or high.
+- List in evidenceIds the ledger entries the score rests on, and set confidence honestly: HIGH only when independent evidence (verified in a source other than the company's own claims) supports the score; LOW when it rests on the company's claims or on missing information.
+- Set conviction (for the memo as a whole) no higher than the confidence of the Science & Technology and Genesys Strategic Fit scores.
+
 ## 3. Returns
 - Give BEAR, BASE and BULL scenarios. For each:
   - exit route (licence, M&A, IPO, asset sale)
@@ -479,7 +486,13 @@ ${pipeline}`;
 }
 
 export type Precedents = {
-  historical: (Pick<HistoricalDeal, "id" | "companyName" | "decisionYear" | "decision" | "decisionRationale" | "outcome" | "outcomeNotes" | "sector" | "modality" | "indication" | "stage" | "digest"> & { why: string })[];
+  historical: (Pick<HistoricalDeal, "id" | "companyName" | "decisionYear" | "decision" | "decisionRationale" | "outcome" | "outcomeNotes" | "sector" | "modality" | "indication" | "stage" | "digest"> & {
+    why: string;
+    /** "archive": a past deal in the Training Studio; "deal": a deal decided on this platform. */
+    source?: "archive" | "deal";
+    /** For deals decided on this platform: GAIA's own call at the time. */
+    gaiaCall?: string | null;
+  })[];
   exemplars: (Pick<Exemplar, "id" | "title" | "recommendation" | "overallScore" | "partnerCommentary" | "memo"> & { why: string })[];
   /** The most similar Genesys portfolio companies (their full record is in the firm context). */
   portfolio?: { name: string; outcome: string; why: string }[];
@@ -503,7 +516,7 @@ export function precedentsBlock(p: Precedents): string | null {
         `### ${h.companyName}${h.decisionYear ? ` (${h.decisionYear})` : ""}: ${DECISION_LABEL[h.decision]}
 - Profile: ${[h.sector, h.modality, h.indication, h.stage].filter(Boolean).join("; ")}
 - Why it was retrieved: ${h.why}
-- Partners' rationale at the time: ${h.decisionRationale}
+- Partners' rationale at the time: ${h.decisionRationale}${h.gaiaCall ? `\n- Screened on this platform; your own call at the time was to ${h.gaiaCall}.` : ""}
 - What happened next: ${h.outcome}${h.outcomeNotes ? `: ${h.outcomeNotes}` : ""}${h.digest ? `\n- Summary of the materials they saw: ${h.digest}` : ""}`,
     )
     .join("\n\n");

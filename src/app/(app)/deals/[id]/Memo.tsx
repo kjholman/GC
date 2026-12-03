@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { Memo } from "@/lib/ai/schema";
+import { scoreBasis, type Memo } from "@/lib/ai/schema";
 import { Card, SectionTitle, cx, scoreColor } from "@/components/ui";
 import { EvidenceTag } from "./Evidence";
 
@@ -105,6 +105,7 @@ function SourcingSummary({ memo, webSourceCount }: { memo: Memo; webSourceCount:
 }
 
 export function MemoView({ memo, firstAnalysis = false, webSourceCount = 0 }: { memo: Memo; firstAnalysis?: boolean; webSourceCount?: number }) {
+  const basisByDim = new Map(scoreBasis(memo).map((b) => [b.dimension, b]));
   return (
     <div className="space-y-8">
       <SourcingSummary memo={memo} webSourceCount={webSourceCount} />
@@ -143,11 +144,27 @@ export function MemoView({ memo, firstAnalysis = false, webSourceCount = 0 }: { 
 
       <Card>
         <SectionTitle eyebrow="Scorecard" title="Assessment by dimension" />
+        <p className="-mt-2 mb-4 text-[12.5px] leading-relaxed text-muted">
+          Each score shows GAIA&rsquo;s stated confidence and how strong the evidence behind it is, judged from the evidence ledger: strong means at least two independently verified sources.
+        </p>
         <div className="divide-y divide-line">
-          {memo.scorecard.map((s) => (
+          {memo.scorecard.map((s) => {
+            const b = basisByDim.get(s.dimension);
+            return (
             <details key={s.dimension} className="group py-4 first:pt-0">
               <summary className="flex cursor-pointer list-none items-center gap-5">
-                <div className="w-52 shrink-0 text-[14px] font-medium text-navy-900">{s.dimension}</div>
+                <div className="w-52 shrink-0">
+                  <div className="text-[14px] font-medium text-navy-900">{s.dimension}</div>
+                  {b && (
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                      {b.confidence && <span className="text-muted">{b.confidence.toLowerCase()} confidence</span>}
+                      <span className={cx("rounded-full px-1.5 py-px", b.strength === "strong" ? "bg-pos-bg text-pos" : b.strength === "moderate" ? "bg-mist text-ink-soft" : "bg-warn-bg text-warn")} title={`${b.cited} evidence entries cited, ${b.independent} independently verified`}>
+                        {b.strength} evidence
+                      </span>
+                      {b.overconfident && <span className="text-warn" title="The stated confidence is higher than the evidence supports">check</span>}
+                    </div>
+                  )}
+                </div>
                 <div className="flex h-2 flex-1 gap-[3px]">
                   {Array.from({ length: 10 }).map((_, i) => (
                     <div key={i} className="flex-1 rounded-[1px]" style={{ background: i < s.score ? scoreColor(s.score * 10) : "var(--color-line)" }} />
@@ -167,7 +184,8 @@ export function MemoView({ memo, firstAnalysis = false, webSourceCount = 0 }: { 
                 </div>
               </div>
             </details>
-          ))}
+            );
+          })}
         </div>
       </Card>
 

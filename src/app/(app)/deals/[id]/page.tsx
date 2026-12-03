@@ -12,18 +12,19 @@ import { AnalystAvatar } from "@/components/Analyst";
 import { MemeScene } from "@/components/MemeScene";
 import { refreshSlug } from "@/lib/deals/slug";
 import { formatUsd, spendByDeal } from "@/lib/ai/usage";
-import { GapsView, PassReasons, SourcesList, VersionHistory, collectWebSources, type VersionRow } from "./History";
+import { GapsView, PassReasons, SourceQualityCard, SourcesList, VersionHistory, collectWebSources, type VersionRow } from "./History";
 import { LogoEditor } from "./LogoEditor";
 import { RemoveDocument } from "./RemoveDocument";
 import { ensureDealLogo, fmtElapsed } from "@/lib/ai/analyst";
 import { after } from "next/server";
 import { StepLog, asSteps } from "./StepLog";
 import { CopyButton } from "./CopyButton";
-import { FeedbackPanel, FollowUpPanel, NoteForm, RerunButton, SignOffPanel, StatusPanel, ResumeButton } from "./DealActions";
+import { DecisionPanel, FeedbackPanel, FollowUpPanel, NoteForm, RerunButton, SignOffPanel, StatusPanel, ResumeButton } from "./DealActions";
 import { EvidenceProvider } from "./Evidence";
 import { EvidenceLedger, VerificationBanner } from "./Verification";
 import { CompetitorsView } from "./Competitors";
 import type { VerificationReport } from "@/lib/ai/verify";
+import type { SourceQuality } from "@/lib/ai/sources";
 import { DiligenceView, FinancialsView, FitView, IPView, MarketView, MemoView, Paras, RequestsView, TeamView } from "./Memo";
 import { PrintButton } from "./PrintButton";
 import { Tabs } from "./Tabs";
@@ -474,6 +475,8 @@ export default async function DealPage({ params, searchParams }: PageProps<"/dea
                   id: "research",
                   label: "Research brief",
                   content: (
+                    <div className="space-y-6">
+                    <SourceQualityCard quality={(shown.sourceQuality as SourceQuality | null) ?? null} />
                     <Card>
                       <SectionTitle eyebrow="Independent research" title="Web research brief" />
                       {shown.research ? (
@@ -482,6 +485,7 @@ export default async function DealPage({ params, searchParams }: PageProps<"/dea
                         <p className="text-[14px] text-muted">No web research was run for this version.</p>
                       )}
                     </Card>
+                    </div>
                   ),
                 },
                 {
@@ -575,6 +579,18 @@ export default async function DealPage({ params, searchParams }: PageProps<"/dea
             />
           )}
           <StatusPanel key={deal.status} dealId={deal.id} status={deal.status} canPartner={canPartner} />
+          <DecisionPanel
+            key={`dec-${deal.finalDecision}-${deal.outcome}-${deal.updatedAt.getTime()}`}
+            dealId={deal.id}
+            canPartner={canPartner}
+            record={{
+              finalDecision: deal.finalDecision,
+              decidedAt: deal.decidedAt ? deal.decidedAt.toISOString().slice(0, 10) : null,
+              decisionNote: deal.decisionNote,
+              outcome: deal.outcome,
+              outcomeNotes: deal.outcomeNotes,
+            }}
+          />
           <Card>
             <div className="eyebrow mb-3">Tools</div>
             <div className="flex flex-col items-start gap-1">

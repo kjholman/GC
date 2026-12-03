@@ -41,7 +41,7 @@ Staff browser --HTTPS--> Web app (App Service) --HTTPS (TLS)--> api.anthropic.co
 - **Staff to the web app:** HTTPS only (TLS 1.2+). GAIA's sign-in is unchanged: approved Genesys addresses get an emailed six-digit code. Optional App Service access restrictions limit it to office and VPN addresses.
 - **Web app to the database:** the database is inside a virtual network with no public address, and the app joins that network. (Firewall rules on the app's outbound IPs would work, but those IPs are shared with other Azure customers.)
 - **Web app to Anthropic and back:** the app opens an outbound HTTPS connection to `api.anthropic.com` with the API key from Key Vault; the answer returns on the same connection. Anthropic never connects into Azure: no inbound port or webhook. Results are saved to the database over the private network.
-- **Other outbound:** the email service for sign-in codes, and optionally company websites and icon services for logos. If IT restricts egress, allow these and `api.anthropic.com:443`. A NAT gateway gives one fixed outbound IP if wanted.
+- **Other outbound:** the email service for sign-in codes; the public registries GAIA queries directly (`clinicaltrials.gov`, `api.fda.gov`, `eutils.ncbi.nlm.nih.gov`); `api.voyageai.com` only if embeddings are switched on; and optionally company websites and icon services for logos. If IT restricts egress, allow these and `api.anthropic.com:443`. Web search and page reads run on Anthropic's side, so they need no outbound rule here. A NAT gateway gives one fixed outbound IP if wanted.
 
 ## Before you start
 
@@ -171,7 +171,7 @@ az webapp config appsettings set -g $RG -n $APP --settings \
   ANTHROPIC_API_KEY="$(ref anthropic-api-key)" RESEND_API_KEY="$(ref resend-api-key)" \
   ALLOWED_EMAIL_DOMAINS=genesyscapital.com SEED_ADMIN_EMAILS="<admin addresses>" ADMIN_EMAIL="<the one administrator>" \
   ANTHROPIC_MODEL=claude-opus-5-5 ANTHROPIC_FAST_MODEL=claude-sonnet-5-5 \
-  ANALYSIS_EFFORT=medium ENABLE_WEB_RESEARCH=true ENABLE_ADMIN_BYPASS=false \
+  ANALYSIS_EFFORT=medium ENABLE_WEB_RESEARCH=true REGISTRY_LOOKUPS=true ENABLE_ADMIN_BYPASS=false \
   SESSION_IDLE_HOURS=6 SESSION_TTL_HOURS=168 WEBSITES_PORT=3000 \
   APP_URL="https://$APP.azurewebsites.net"
 az webapp restart -g $RG -n $APP

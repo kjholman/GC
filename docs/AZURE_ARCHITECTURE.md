@@ -15,7 +15,8 @@ rg-gaia-prod-cc (Canada Central)
    ├─ snet-app   App Service VNet integration; all outbound traffic routed here
    ├─ snet-psql  PostgreSQL 16 (psql-gaia-prod), VNet-injected, no public access
    └─ snet-pe    private endpoints: Key Vault, Foundry (later Blob Storage, registry)
-   NAT gateway (one outbound IP) ──> email (ACS, SMTP 587), company websites (logo lookup)
+   NAT gateway (one outbound IP) ──> email (ACS, SMTP 587), company websites (logo lookup),
+                                     public registries (ClinicalTrials.gov, openFDA, PubMed)
 
 snet-pe ── private link ──> aif-gaia-prod (Foundry): Claude Opus 5.5 and Sonnet 5.5, inference in the US
 ```
@@ -92,6 +93,9 @@ Secrets are Key Vault references, e.g. `@Microsoft.KeyVault(SecretUri=https://kv
 | `ANTHROPIC_FOUNDRY_RESOURCE` (new) | `aif-gaia-prod` | setting |
 | `ANTHROPIC_MODEL`, `ANTHROPIC_FAST_MODEL` | deployment names `claude-opus-5-5`, `claude-sonnet-5-5` | settings |
 | `ANALYSIS_EFFORT`, `ENABLE_WEB_RESEARCH` | `medium`, `true` | settings |
+| `REGISTRY_LOOKUPS` | `true` (needs outbound HTTPS to clinicaltrials.gov, api.fda.gov, eutils.ncbi.nlm.nih.gov) | settings |
+| `WEB_RESEARCH_BLOCKED_DOMAINS` | unset (default list) | settings |
+| `VOYAGE_API_KEY` | unset unless embeddings are approved | Key Vault reference |
 | `ANTHROPIC_API_KEY` | not set (managed identity) | |
 | `WEBSITES_PORT` | `3000` | setting |
 | `APPLICATIONINSIGHTS_CONNECTION_STRING` | from `appi-gaia-prod` | setting |

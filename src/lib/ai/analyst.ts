@@ -4,22 +4,26 @@ import type { Analysis, DealStatus, Document, PortfolioCompany, Prisma } from "@
 import { db } from "../db";
 import { env } from "../env";
 import { FIRM_SETTINGS, getFirmSettings } from "../training/settings";
-import { findPrecedents, similarity } from "../training/retrieval";
+import { findPrecedents, refreshEmbeddings, similarity } from "../training/retrieval";
 import { noteResume, partialRecorder, resumeBlock, savedPartial } from "./partial";
 import { coverageNote, prepareFiles, type InputFile, type PreparedFiles } from "./files";
-import { FALLBACK_BETA, anthropic, structuredCall, textOf, type ContentBlock } from "./client";
+import { FALLBACK_BETA, anthropic, structuredCall, textOf, type ContentBlock, type StructuredArgs } from "./client";
 import { plainPunctuation } from "./style";
 import { isCreditError, recordCreditOk, recordCreditProblem } from "./credit";
 import { assertCredit, isCreditLimitError } from "../credits/limits";
 import { INFERENCE_GEO, RegionError, checkRegion } from "./region";
+import { DEFAULT_BLOCKED_DOMAINS, SOURCE_GUIDANCE, hostOf, sourceQuality, type SourceQuality } from "./sources";
+import { registryEnabled, registryLookup } from "./registry";
+import { configKey, currentConfig, promptVersion } from "./version";
 import { meteredUsd, recordUsage, withMeter } from "./usage";
 import { findPortfolioMatch } from "../deals/portfolio";
+import { trackRecordBlock } from "../deals/outcomes";
 import { cleanDomain, inspectLogo, logoFromWebsite, websiteFromText } from "../deals/logo";
 import { refreshSlug } from "../deals/slug";
 import { sendAnalysisProblem, sendAnalysisReady } from "../mailer";
 import { FEEDBACK_AREA_LABEL } from "../feedback/options";
 import { automatedChecks, correctionsBlock, modelFactCheck, sourceTexts, summarise, type VerificationReport } from "./verify";
-import { CompetitorSweepSchema, FingerprintSchema, MemoSchema, normaliseMemo, type CompetitorSweep, type Fingerprint, type Memo } from "./schema";
+import { CompetitorSweepSchema, FingerprintSchema, MemoSchema, normaliseMemo, scoreBasis, type CompetitorSweep, type Fingerprint, type Memo } from "./schema";
 
 import {
   ANALYST_PROFILE,
@@ -196,10 +200,16 @@ async function researchTurns(
       inference_geo: INFERENCE_GEO,
       betas: [FALLBACK_BETA],
       fallbacks: "default",
+      // Automatic prompt caching: each search inside the turn re-reads everything before it,
+      // so caching the growing conversation bills those re-reads at the cache rate.
+      cache_control: { type: "ephemeral" },
       tools: [
-        { type: "web_search_20260209", name: "web_search", max_uses: limits.search },
+        // Low-quality and user-generated sites are never searched (see sources.ts).
+        { type: "web_search_20260209", name: "web_search", max_uses: limits.search, blocked_domains: blockedDomains() },
         // Cap each fetched page: long pages are the biggest hidden cost in research.
-        ...(limits.fetch > 0 ? [{ type: "web_fetch_20260209" as const, name: "web_fetch" as const, max_uses: limits.fetch, max_content_tokens: 8000 }] : []),
+        ...(limits.fetch > 0
+          ? [{ type: "web_fetch_20260209" as const, name: "web_fetch" as const, max_uses: limits.fetch, max_content_tokens: 8000, blocked_domains: blockedDomains() }]
+          : []),
       ],
       messages,
     });
@@ -217,6 +227,12 @@ async function researchTurns(
     return plainPunctuation(textOf(response.content).trim()) || null;
   }
   return null;
+}
+
+/** Sites the web research never uses: WEB_RESEARCH_BLOCKED_DOMAINS (comma-separated) or the default list. */
+export function blockedDomains(): string[] {
+  const raw = process.env.WEB_RESEARCH_BLOCKED_DOMAINS;
+  return raw != null ? raw.split(",").map((d) => d.trim().toLowerCase()).filter(Boolean) : DEFAULT_BLOCKED_DOMAINS;
 }
 
 /**
@@ -330,12 +346,12 @@ export async function ensureDealLogo(dealId: string): Promise<void> {
 
 /** Science, regulatory precedent, licensing comps and contradictions. */
 function researchBrief(companyName: string, input: ContentBlock[]) {
-  return webResearch("research: science", `Company under review: ${companyName}.\n\n${RESEARCH_PROMPT}`, input, { search: 8, fetch: 5 });
+  return webResearch("research: science", `Company under review: ${companyName}.\n\n${RESEARCH_PROMPT}\n\n${SOURCE_GUIDANCE}`, input, { search: 8, fetch: 5 });
 }
 
 /** Dedicated diligence passes: founders and management, IP, market. */
 function diligenceResearch(step: string, prompt: string, companyName: string, input: ContentBlock[]) {
-  return webResearch(step, `Company under review: ${companyName}.\n\n${prompt}`, input, { search: 8, fetch: 5 });
+  return webResearch(step, `Company under review: ${companyName}.\n\n${prompt}\n\n${SOURCE_GUIDANCE}`, input, { search: 8, fetch: 5 });
 }
 
 /**
@@ -358,7 +374,7 @@ const cleanUrl = (u: string) => u.replace(/[.,;]+$/, "");
  * table. Entries whose sources do not appear in the research notes are dropped.
  */
 export async function competitorSweep(companyName: string, docs: ContentBlock[]): Promise<{ notes: string; sweep: CompetitorSweep } | null> {
-  const notes = await webResearch("research: competitors", `Company under review: ${companyName}.\n\n${COMPETITOR_SWEEP_PROMPT}`, docs, { search: 15, fetch: 8 });
+  const notes = await webResearch("research: competitors", `Company under review: ${companyName}.\n\n${COMPETITOR_SWEEP_PROMPT}\n\n${SOURCE_GUIDANCE}`, docs, { search: 15, fetch: 8 });
   if (!notes) return null;
   const { data } = await structuredCall({
     schema: CompetitorSweepSchema,
@@ -422,7 +438,7 @@ function pickRelevant<T>(items: T[], score: (x: T) => number, limit: number, rel
  * deal: the closest portfolio companies in full and the rest by name, the most relevant
  * lessons plus the latest ones. Principles, settings and funding stages always go in full.
  */
-export async function buildFirmContext(opts: { excludeDealId?: string; focus?: FirmFocus } = {}) {
+export async function buildFirmContext(opts: { excludeDealId?: string; focus?: FirmFocus; trackRecord?: boolean } = {}) {
   const [settings, principles, allFeedback, allPortfolio, recentPipeline, files, stages] = await Promise.all([
     getFirmSettings(),
     db.investmentPrinciple.findMany({ where: { active: true }, orderBy: { createdAt: "asc" } }),
@@ -503,18 +519,24 @@ export async function buildFirmContext(opts: { excludeDealId?: string; focus?: F
     block = firmContextBlock({ settings, principles, stages, portfolioOthers, ...step() });
     if (block.length <= FIRM_CONTEXT_BUDGET) break;
   }
-  return block;
+  // How GAIA's own earlier calls turned out (skipped in accuracy tests, which replay the past).
+  const track = opts.trackRecord === false ? null : await trackRecordBlock(focus, opts.excludeDealId).catch((err) => {
+    console.error("[analyst] could not build the track record", err);
+    return null;
+  });
+  return track ? `${block}\n\n${track}` : block;
 }
 
 /** Characters of firm context per analysis (roughly 30,000 tokens). */
 const FIRM_CONTEXT_BUDGET = 120_000;
 
-export function systemBlocks(firmContext: string): Anthropic.Beta.BetaTextBlockParam[] {
+export function systemBlocks(firmContext: string, opts: { cacheFirm?: boolean } = {}): Anthropic.Beta.BetaTextBlockParam[] {
   return [
     { type: "text", text: `${ANALYST_PROFILE}\n\n${METHODOLOGY}`, cache_control: { type: "ephemeral", ttl: "1h" } },
-    // Not cached: the firm context is tailored to each deal and is rarely sent twice within
-    // five minutes, so writing it to the cache (billed at 1.25x) would almost never be repaid.
-    { type: "text", text: firmContext },
+    // In a live analysis the firm context is tailored to the deal and rarely sent twice within
+    // the hour, so caching it would rarely be repaid. Accuracy tests send the same firm context
+    // with every past deal, so there it is cached.
+    opts.cacheFirm ? { type: "text", text: firmContext, cache_control: { type: "ephemeral", ttl: "1h" } } : { type: "text", text: firmContext },
   ];
 }
 
@@ -590,7 +612,15 @@ export async function underwrite(args: {
   corrections?: string;
   mode?: "structured" | "json";
   onSection?: (key: string) => void;
+  /** Accuracy tests: cache the firm context (same for every deal) and the documents (same for every repeat). */
+  cache?: { firm?: boolean; docs?: boolean };
 }) {
+  const { data, usage, model } = await structuredCall(memoCallArgs(args));
+  return { memo: normaliseMemo(data), usage, model };
+}
+
+/** The memo request itself, shared by live analyses, accuracy tests and batch requests. */
+export function memoCallArgs(args: Parameters<typeof underwrite>[0]): StructuredArgs<typeof MemoSchema> {
   const priorBlock = args.prior ? priorAnalysesBlock(args.prior) : null;
   const precedents = precedentsBlock(args.precedents);
   const task = [
@@ -613,18 +643,21 @@ export async function underwrite(args: {
     args.corrections ? `\n${args.corrections}` : "",
   ].join("\n");
 
-  const { data, usage, model } = await structuredCall({
+  // The last document carries a cache breakpoint when the same documents are sent again (repeats).
+  const docs = args.cache?.docs && args.docs.length
+    ? [...args.docs.slice(0, -1), { ...args.docs[args.docs.length - 1], cache_control: { type: "ephemeral", ttl: "1h" } } as ContentBlock]
+    : args.docs;
+  return {
     schema: MemoSchema,
-    step: args.corrections ? "memo correction" : "memo",
+    step: args.corrections ? "memo correction" : args.backtest ? "memo (accuracy test)" : "memo",
     // The memo's format is too large for Anthropic's strict mode ("compiled grammar is too
     // large"), so it is always requested as JSON and validated and repaired on our side.
     mode: args.mode ?? "json",
     onSection: args.onSection,
     effort: env.analysisEffort,
-    system: systemBlocks(args.firmContext),
-    content: [...args.docs, { type: "text", text: task }],
-  });
-  return { memo: normaliseMemo(data), usage, model };
+    system: systemBlocks(args.firmContext, { cacheFirm: args.cache?.firm }),
+    content: [...docs, { type: "text", text: task }],
+  };
 }
 
 function precedentsSummary(p: Precedents) {
@@ -726,12 +759,13 @@ async function saveCheckpoint(id: string, patch: Omit<Checkpoint, "research">, r
 type ResearchStore = {
   passes?: Partial<Record<Pass, { text: string; at: string }>>;
   sweep?: { notes: string; sweep: CompetitorSweep; at: string };
+  registry?: { text: string; at: string };
 };
 
 /** Merges new research into the deal's store (atomic, safe while passes finish in parallel). */
 async function saveDealResearch(dealId: string, patch: ResearchStore) {
   const passes = JSON.stringify(patch.passes ?? {});
-  const rest = JSON.stringify(patch.sweep ? { sweep: patch.sweep } : {});
+  const rest = JSON.stringify({ ...(patch.sweep ? { sweep: patch.sweep } : {}), ...(patch.registry ? { registry: patch.registry } : {}) });
   await db.$executeRaw`UPDATE "Deal" SET "researchStore" = COALESCE("researchStore", '{}'::jsonb) || ${rest}::jsonb || jsonb_build_object('passes', COALESCE("researchStore"->'passes', '{}'::jsonb) || ${passes}::jsonb) WHERE "id" = ${dealId}`.catch(
     (err) => console.error("[analyst] could not save research to the deal", err),
   );
@@ -801,7 +835,11 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
 
   await db.analysis.update({
     where: { id: analysisId },
-    data: { status: "RUNNING", startedAt: new Date(), progress: "Reading submitted materials", stage: "reading", error: null, pauseReason: null },
+    // The prompts and configuration this version runs on, so its memo can always be traced and compared.
+    data: {
+      status: "RUNNING", startedAt: new Date(), progress: "Reading submitted materials", stage: "reading", error: null, pauseReason: null,
+      promptVersion: promptVersion(), configKey: configKey(currentConfig()),
+    },
   });
   await logStep(
     analysisId,
@@ -919,7 +957,8 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
     await setProgress(analysisId, "Looking up similar past Genesys deals", "reading");
     const tCtx = Date.now();
     await logStep(analysisId, "Looking for similar deals in Genesys's history", "start");
-    const precedents = await findPrecedents(probe);
+    // Matched on labels, on the company profile's text and (if configured) on meaning.
+    const precedents = await findPrecedents({ ...probe, text: dossier }, { excludeDealId: deal.id });
     await logStep(
       analysisId,
       precedents.historical.length
@@ -1005,6 +1044,29 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
         ...(sweepDone && !store.sweep ? { sweep: { ...sweepDone, at: foundAt } } : {}),
       });
     }
+    // Registry data: the company's trials, the field's active trials, approved products and
+    // publications, fetched directly from ClinicalTrials.gov, openFDA and PubMed. Reused for 30 days.
+    let registry: string | null = (store.registry && fresh(store.registry.at) ? store.registry.text : null) ?? null;
+    if (registry) await logStep(analysisId, "Re-using the registry lookups already done (ClinicalTrials.gov, FDA, PubMed)", "info");
+    else if (env.webResearchEnabled && registryEnabled()) {
+      const tReg = Date.now();
+      await logStep(analysisId, "Looking the company up in ClinicalTrials.gov, FDA records and PubMed", "start");
+      const found = await registryLookup({ companyName, sector: probe.sector, modality: probe.modality, indication: probe.indication }).catch((err) => {
+        console.error("[analyst] registry lookup failed", err);
+        return { text: null, failed: ["all registries"] };
+      });
+      registry = found.text;
+      if (registry) await saveDealResearch(deal.id, { registry: { text: registry, at: new Date().toISOString() } });
+      const cited = registry ? new Set(registry.match(URL_RE) ?? []).size : 0;
+      await logStep(
+        analysisId,
+        registry
+          ? `Registry lookups done: ${plural(cited, "record")}${found.failed.length ? `; not available: ${found.failed.join(", ")}` : ""} (${fmtElapsed(Date.now() - tReg)})`
+          : `Couldn't reach the registries (${found.failed.join(", ") || "no response"}); continuing with web research`,
+        registry ? "done" : "warn",
+      );
+      await saveTiming(analysisId, "Registry lookups", Date.now() - tReg);
+    }
     const missing = legacy ? [] : [...PASSES].filter((k) => !passes[k]);
     if (legacy || missing.length < 4 || sweepDone) {
       const names = [...(legacy ? ["the earlier research"] : [...PASSES].filter((k) => passes[k]).map((k) => PASS_LABEL[k])), ...(sweepDone ? ["the competitor sweep"] : [])];
@@ -1040,6 +1102,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       const finished = (what: string) => (t: string) => `Finished ${what}${sourcesIn(t) ? ` (${plural(sourcesIn(t), "source")})` : ""}`;
       const input: ContentBlock[] = [
         ...researchInput(dossier, blocks),
+        ...(registry ? [{ type: "text" as const, text: `${registry}\n\nBuild on this registry data: verify it, explain what it means for the company, and search for what it cannot show.` }] : []),
         ...(analysis.instructions ? [{ type: "text" as const, text: `## The Genesys team's instructions for this analysis (apply them to your research where relevant)\n${analysis.instructions}` }] : []),
       ];
       const run = (k: Pass): Promise<string | null> =>
@@ -1086,13 +1149,15 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
         ["Company track record (independent sources, with the deck's claims checked)", passes.company],
       ] as [string, string | undefined][]
     ).filter(([, v]) => v) as [string, string][];
-    const research: string | null = legacy ?? (sections.length ? sections.map(([h, v]) => `## ${h}\n\n${v}`).join("\n\n") : null);
+    const researchText: string | null = legacy ?? (sections.length ? sections.map(([h, v]) => `## ${h}\n\n${v}`).join("\n\n") : null);
+    // Registry data goes first: it is primary-source and citable.
+    const research: string | null = [registry, researchText].filter(Boolean).join("\n\n") || null;
     const competitors: CompetitorSweep | null = sweepDone?.sweep ?? null;
     const competitorNotes: string | null = sweepDone?.notes || null;
     // Keep the research on this version straight away, so a later re-run can find it.
     await db.analysis.update({
       where: { id: analysisId },
-      data: { research, competitorNotes, competitors: (competitors ?? undefined) as unknown as Prisma.InputJsonValue },
+      data: { research, registryData: registry, competitorNotes, competitors: (competitors ?? undefined) as unknown as Prisma.InputJsonValue },
     });
     // Everything retrieved from the web is a citable source for the fact-check.
     const webSources = [research, competitorNotes].filter(Boolean).join("\n\n") || null;
@@ -1241,6 +1306,19 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
 
     // Gaps the app knows about for certain, added to the ones the memo identified.
     // A memo that names nobody on the team must say so as a gap, never as a finding.
+    // How reliable the web sources were, and which key claims rest only on weak ones.
+    const sq: SourceQuality = sourceQuality(
+      [
+        ...sections.map(([label, text]) => ({ label, text })),
+        { label: "Competitor sweep", text: competitorNotes },
+      ],
+      memo.evidence ?? [],
+      cleanDomain(deal.website ?? memo.company.website ?? "") || null,
+    );
+    // Scores stated with more confidence than their evidence supports, and decisive scores on thin evidence.
+    const basis = scoreBasis(memo);
+    const DECISIVE = new Set(["Science & Technology", "Genesys Strategic Fit"]);
+    const thinScores = basis.filter((b) => b.overconfident || (DECISIVE.has(b.dimension) && b.strength === "thin"));
     const noTeam = !(memo.team?.members?.length);
     const teamGapListed = (memo.gaps ?? []).some((g) => /team|founder|management/i.test(`${g.area} ${g.gap}`));
     const systemGaps: Memo["gaps"] = [
@@ -1254,6 +1332,22 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
             priority: "CRITICAL" as const,
           }]
         : []),
+      ...thinScores.map((b) => ({
+        area: "Scoring",
+        gap: `The ${b.dimension} score (${b.score}/10${b.confidence ? `, stated confidence ${b.confidence.toLowerCase()}` : ""}) rests on thin evidence.`,
+        whyItIsAGap: `It cites ${plural(b.cited, "evidence entry", "evidence entries")}, ${b.independent} independently verified. The score could move once the evidence is in.`,
+        howToClose: "Check the evidence behind this score, or ask the founders for the data that would confirm it, before relying on it.",
+        whoCanClose: "GENESYS_TEAM" as const,
+        priority: DECISIVE.has(b.dimension) ? ("IMPORTANT" as const) : ("SUPPLEMENTARY" as const),
+      })),
+      ...sq.weakClaims.slice(0, 5).map((c) => ({
+        area: "Sources",
+        gap: `[${c.id}] "${c.claim.slice(0, 160)}" rests only on a weak web source.`,
+        whyItIsAGap: `Its only source is ${hostOf(c.url) ?? c.url}, which is not a primary source or established press.`,
+        howToClose: "Confirm it from a primary source (registry, regulator, journal, filing) or with the founders.",
+        whoCanClose: "GENESYS_TEAM" as const,
+        priority: "IMPORTANT" as const,
+      })),
       ...failedResearch.map((label) => ({
         area: "Research",
         gap: `The ${label} web research could not be completed.`,
@@ -1302,6 +1396,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
           precedents: precedentsSummary(precedents) as unknown as Prisma.InputJsonValue,
           verification: report as unknown as Prisma.InputJsonValue,
           verificationStatus: report.status,
+          sourceQuality: sq as unknown as Prisma.InputJsonValue,
           revisions: report.revisions,
           recommendation: memo.recommendation,
           overallScore: memo.overallScore,
@@ -1342,6 +1437,8 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       }),
     ]);
     await logStep(analysisId, `Finished: ${RECOMMENDATION_TEXT[memo.recommendation]}. The memo is ready for review and sign-off`, "done");
+    // Keep this deal's embedding current for retrieval by meaning (only when a provider is set).
+    void refreshEmbeddings().catch((err) => console.error("[analyst] could not refresh embeddings", err));
     const slug = await refreshSlug(deal.id);
     // The finished memo may name the website: check that site (no new web search) if there is still no logo.
     void (async () => {
@@ -1466,10 +1563,6 @@ export async function recoverStaleAnalyses() {
     resumed++;
   }
   if (resumed) console.log(`[startup] resumed ${resumed} interrupted analys${resumed === 1 ? "is" : "es"}`);
-  await db.backtestRun.updateMany({
-    where: { status: { in: ["RUNNING", "QUEUED"] }, createdAt: { lt: cutoff } },
-    data: { status: "FAILED", error: "Interrupted by a server restart." },
-  });
   await db.historicalDeal.updateMany({
     where: { ingestStatus: "PROCESSING", updatedAt: { lt: cutoff } },
     data: { ingestStatus: "FAILED", ingestError: "Interrupted by a server restart. Retry ingestion." },

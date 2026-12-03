@@ -42,6 +42,8 @@ export type PreparedFiles = {
   textOnly: string[];
   /** Files of which only an excerpt fits. */
   partial: string[];
+  /** Files API ids uploaded for this input (deleted by cleanup). */
+  uploaded: string[];
   cleanup: () => Promise<void>;
 };
 
@@ -53,7 +55,7 @@ export async function pdfInfo(data: Uint8Array): Promise<{ pageCount: number; te
 
 const estTextTokens = (s: string) => Math.ceil(s.length / CHARS_PER_TOKEN);
 
-export async function prepareFiles(files: InputFile[]): Promise<PreparedFiles> {
+export async function prepareFiles(files: InputFile[], opts: { expirySeconds?: number } = {}): Promise<PreparedFiles> {
   const blocks: ContentBlock[] = [];
   const omitted: string[] = [];
   const textOnly: string[] = [];
@@ -81,7 +83,7 @@ export async function prepareFiles(files: InputFile[]): Promise<PreparedFiles> {
   const upload = async (f: InputFile) => {
     const meta = await anthropic().files.upload({
       file: await toFile(Buffer.from(f.data), f.filename, { type: f.mimeType }),
-      expires_in_seconds: 86_400,
+      expires_in_seconds: opts.expirySeconds ?? 86_400,
     });
     uploaded.push(meta.id);
     return meta.id;
@@ -149,6 +151,7 @@ export async function prepareFiles(files: InputFile[]): Promise<PreparedFiles> {
     omitted,
     textOnly,
     partial,
+    uploaded,
     cleanup: async () => {
       await Promise.all(uploaded.map((id) => anthropic().files.delete(id).catch(() => undefined)));
     },

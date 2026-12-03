@@ -80,6 +80,10 @@ export const MemoSchema = z.object({
       score: z.number().int().describe("1-10"),
       assessment: z.string(),
       evidence: z.string().describe("What in the materials supports this score, with slide/page refs where possible."),
+      confidence: z
+        .enum(["HIGH", "MEDIUM", "LOW"])
+        .describe("How sure you are of this score. HIGH: independent evidence, the score would not move with more diligence. MEDIUM: some independent evidence, could move one or two points. LOW: rests on the company's own claims or on missing information."),
+      evidenceIds: z.array(z.string()).describe("The evidence ledger ids this score rests on, e.g. [\"E3\", \"E7\"]. Empty if none."),
     }),
   ),
 
@@ -338,6 +342,41 @@ export function normaliseMemo(raw: Memo): Memo {
     dueDiligencePlan: memo.recommendation === "ADVANCE_TO_DILIGENCE" ? memo.dueDiligencePlan : null,
     passReasons: memo.recommendation === "ADVANCE_TO_DILIGENCE" ? [] : (memo.passReasons ?? []),
   };
+}
+
+export type EvidenceStrength = "strong" | "moderate" | "thin";
+export type ScoreBasis = {
+  dimension: string;
+  score: number;
+  confidence: "HIGH" | "MEDIUM" | "LOW" | null;
+  strength: EvidenceStrength;
+  cited: number;
+  independent: number;
+  /** The stated confidence is higher than the evidence behind it supports. */
+  overconfident: boolean;
+};
+
+/**
+ * How well each score is supported, judged by code from the evidence ledger: how many
+ * entries the score cites, and how many are independently verified rather than the
+ * company's own claims or inferences. Flags scores stated with more confidence than
+ * their evidence supports.
+ */
+export function scoreBasis(memo: Pick<Memo, "scorecard" | "evidence">): ScoreBasis[] {
+  const ledger = new Map((memo.evidence ?? []).map((e) => [e.id.trim().toUpperCase(), e]));
+  return (memo.scorecard ?? []).map((s) => {
+    const ids = [...new Set(((s as { evidenceIds?: string[] }).evidenceIds ?? []).map((x) => x.replace(/[[\]\s]/g, "").toUpperCase()))];
+    // Older memos have no evidenceIds: fall back to [E#] tags in the score's own text.
+    const tagged = ids.length ? ids : [...new Set([...`${s.assessment} ${s.evidence}`.matchAll(/\[?(E\d+)\]?/g)].map((m) => m[1].toUpperCase()))];
+    const entries = tagged.map((id) => ledger.get(id)).filter((e): e is NonNullable<typeof e> => !!e);
+    const independent = entries.filter((e) => e.status === "VERIFIED_IN_SOURCE" && e.sourceType !== "ANALYST_INFERENCE").length;
+    const strength: EvidenceStrength = independent >= 2 ? "strong" : independent === 1 || entries.length >= 3 ? "moderate" : "thin";
+    const confidence = (s as { confidence?: "HIGH" | "MEDIUM" | "LOW" }).confidence ?? null;
+    return {
+      dimension: s.dimension, score: s.score, confidence, strength, cited: entries.length, independent,
+      overconfident: (confidence === "HIGH" && strength !== "strong") || (confidence === "MEDIUM" && strength === "thin" && entries.length === 0),
+    };
+  });
 }
 
 export const FingerprintSchema = z.object({

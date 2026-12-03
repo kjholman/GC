@@ -3,6 +3,7 @@
 import { useActionState, useState } from "react";
 import { useRouter } from "next/navigation";
 import { FEEDBACK_AREAS, FEEDBACK_AREA_LABEL } from "@/lib/feedback/options";
+import { RUBRIC } from "@/lib/ai/rubric";
 import { useConfirmSubmit } from "@/components/Confirm";
 import type { DealStatus } from "@prisma/client";
 import {
@@ -12,8 +13,10 @@ import {
   submitFeedbackAction,
   submitFollowUpAction,
   updateStatusAction,
+  recordDecisionAction,
   type ActionState,
 } from "@/lib/deals/actions";
+import { FINAL_DECISIONS, FINAL_DECISION_LABEL, OUTCOMES, OUTCOME_LABEL } from "@/lib/deals/decisionOptions";
 import { Dropzone } from "@/components/Dropzone";
 import { Button, Card, Field, STATUS_META, cx, inputCls } from "@/components/ui";
 
@@ -77,6 +80,68 @@ export function FollowUpPanel({ dealId, disabled, openRequests, awaitingFounders
 }
 
 const ORDER: DealStatus[] = ["SCREENING", "PENDING_INFO", "DILIGENCE", "IC_REVIEW", "INVESTED", "REJECTED", "ARCHIVED"];
+
+export type DecisionRecord = { finalDecision: string | null; decidedAt: string | null; decisionNote: string | null; outcome: string | null; outcomeNotes: string | null };
+
+/**
+ * What the firm finally decided and how the company turned out. Partners record it;
+ * it becomes a precedent for future deals and part of GAIA's track record.
+ */
+export function DecisionPanel({ dealId, record, canPartner }: { dealId: string; record: DecisionRecord; canPartner: boolean }) {
+  const [state, action, pending] = useActionState<ActionState, FormData>(recordDecisionAction.bind(null, dealId), { ok: false });
+  const [editing, setEditing] = useState(false);
+  const [decision, setDecision] = useState(record.finalDecision ?? "");
+  const has = !!record.finalDecision;
+  return (
+    <Card>
+      <div className="eyebrow mb-1">Decision and outcome</div>
+      <p className="mb-3 text-[12.5px] leading-relaxed text-ink-soft">
+        What the firm decided and how the company turned out. Decided deals become precedents for future analyses, and GAIA sees how its own call compared.
+      </p>
+      {has && !editing ? (
+        <div className="space-y-1.5 text-[13px]">
+          <div><span className="text-muted">Decision: </span><span className="font-medium text-navy-900">{FINAL_DECISION_LABEL[record.finalDecision!] ?? record.finalDecision}</span>{record.decidedAt && <span className="text-muted">, {record.decidedAt}</span>}</div>
+          {record.decisionNote && <p className="text-ink-soft">&ldquo;{record.decisionNote}&rdquo;</p>}
+          <div><span className="text-muted">Outcome: </span><span className="text-ink">{OUTCOME_LABEL[record.outcome ?? "UNKNOWN"]}</span>{record.outcomeNotes && <span className="text-ink-soft">. {record.outcomeNotes}</span>}</div>
+          {canPartner && <button type="button" onClick={() => setEditing(true)} className="mt-1 text-[12.5px] font-medium text-navy-700 hover:underline">Update</button>}
+        </div>
+      ) : !canPartner ? (
+        <p className="text-[13px] text-muted">No decision recorded yet. A partner records it here.</p>
+      ) : (
+        <form action={action} className="space-y-3">
+          <Field label="The firm's decision">
+            <select name="finalDecision" value={decision} onChange={(e) => setDecision(e.target.value)} className={inputCls}>
+              <option value="">Not decided yet</option>
+              {FINAL_DECISIONS.map((d) => <option key={d.id} value={d.id}>{d.label}</option>)}
+            </select>
+          </Field>
+          {decision && (
+            <>
+              <Field label="Decided on"><input type="date" name="decidedAt" defaultValue={record.decidedAt ?? new Date().toISOString().slice(0, 10)} className={inputCls} /></Field>
+              <Field label="Why" hint="The main reasons, in a sentence or two. GAIA reads this on similar deals.">
+                <textarea name="decisionNote" rows={2} defaultValue={record.decisionNote ?? ""} className={inputCls} />
+              </Field>
+            </>
+          )}
+          <Field label="How the company turned out">
+            <select name="outcome" defaultValue={record.outcome ?? "UNKNOWN"} className={inputCls}>
+              {OUTCOMES.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
+            </select>
+          </Field>
+          <Field label="Outcome notes" hint="e.g. Acquired by Novartis in 2029 for US$450M; Phase 2 missed its endpoint.">
+            <input name="outcomeNotes" defaultValue={record.outcomeNotes ?? ""} className={inputCls} />
+          </Field>
+          {state.error && <p className="text-[13px] text-neg">{state.error}</p>}
+          {state.ok && !pending && <p className="text-[13px] text-pos">Saved.</p>}
+          <div className="flex gap-2">
+            <Button type="submit" variant="secondary" disabled={pending} className="flex-1">{pending ? "Saving…" : "Save"}</Button>
+            {has && <Button type="button" variant="ghost" onClick={() => setEditing(false)}>Cancel</Button>}
+          </div>
+        </form>
+      )}
+    </Card>
+  );
+}
 
 export function StatusPanel({ dealId, status, canPartner }: { dealId: string; status: DealStatus; canPartner: boolean }) {
   const [state, action, pending] = useActionState<ActionState, FormData>(updateStatusAction.bind(null, dealId), { ok: false });
@@ -279,6 +344,8 @@ export function FeedbackPanel({ analysisId, version, reviews }: { analysisId: st
   const [verdict, setVerdict] = useState("AGREE");
   const [picked, setPicked] = useState<string[]>([]);
   const [openGroup, setOpenGroup] = useState<string | null>(null);
+  const [grades, setGrades] = useState<Record<string, number>>({});
+  const [gradeOpen, setGradeOpen] = useState(false);
   const toggle = (id: string) => setPicked((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
   return (
     <Card>
@@ -382,6 +449,45 @@ export function FeedbackPanel({ analysisId, version, reviews }: { analysisId: st
                 );
               })}
             </div>
+          </div>
+          <div className="rounded-lg border border-line">
+            <button type="button" onClick={() => setGradeOpen((o) => !o)} className="flex w-full items-center justify-between px-3 py-2 text-left text-[12.5px] text-ink hover:bg-mist/60">
+              <span>
+                Grade the memo <span className="text-muted">(optional, 1 to 5)</span>
+                {Object.keys(grades).length > 0 && <span className="ml-1.5 rounded-full bg-brand-100 px-1.5 text-[11px] font-medium text-brand-700">{Object.keys(grades).length}/{RUBRIC.length}</span>}
+              </span>
+              <span className="text-muted">{gradeOpen ? "−" : "+"}</span>
+            </button>
+            {Object.entries(grades).map(([id, v]) => <input key={id} type="hidden" name={`rubric_${id}`} value={v} />)}
+            {gradeOpen && (
+              <div className="space-y-3 px-3 pb-3">
+                <p className="text-[11.5px] leading-relaxed text-muted">These grades check GAIA&rsquo;s automated grader against partners&rsquo; judgement, so accuracy tests can be trusted.</p>
+                {RUBRIC.map((r) => (
+                  <div key={r.id}>
+                    <div className="text-[12px] font-medium text-ink" title={r.question}>{r.label}</div>
+                    <div className="mt-1 flex gap-1" role="radiogroup" aria-label={r.label}>
+                      {[1, 2, 3, 4, 5].map((n) => (
+                        <button
+                          key={n}
+                          type="button"
+                          role="radio"
+                          aria-checked={grades[r.id] === n}
+                          title={(r.anchors as Record<number, string>)[n] ?? ""}
+                          onClick={() => setGrades((g) => (g[r.id] === n ? Object.fromEntries(Object.entries(g).filter(([k]) => k !== r.id)) : { ...g, [r.id]: n }))}
+                          className={cx(
+                            "h-7 w-9 rounded-md border text-[12px] tabular transition-colors",
+                            grades[r.id] === n ? "border-navy-900 bg-navy-900 text-white" : "border-line-strong bg-paper text-ink-soft hover:border-navy-700",
+                          )}
+                        >
+                          {n}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-muted">{grades[r.id] ? ((r.anchors as Record<number, string>)[grades[r.id]] ?? "") : r.question}</div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
           <div>
             <div className="mb-1.5 text-[12.5px] font-medium text-ink-soft">In your own words</div>

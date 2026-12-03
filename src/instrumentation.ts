@@ -11,5 +11,11 @@ export async function register() {
     await ensureAdminAccount().catch((err) => console.error("[startup] could not set up the administrator account", err));
     const { recoverStaleAnalyses } = await import("./lib/ai/analyst");
     await recoverStaleAnalyses().catch((err) => console.error("[startup] recovery failed", err));
+    // Accuracy tests a restart interrupted carry on; one waiting on a batch picks it up.
+    const { resumeBacktests } = await import("./lib/training/engine");
+    await resumeBacktests().catch((err) => console.error("[startup] could not resume accuracy tests", err));
+    // Embeddings for retrieval by meaning, when a provider is configured (no-op otherwise).
+    const { refreshEmbeddings } = await import("./lib/training/retrieval");
+    void refreshEmbeddings().catch((err) => console.error("[startup] could not refresh embeddings", err));
   }
 }

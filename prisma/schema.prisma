@@ -151,6 +151,18 @@ model Deal {
   analysisCount Int        @default(0)
   recommendation String?
   ownerId       String?
+  /// What the firm finally decided: INVESTED, PASSED, LOST (to another investor) or WITHDRAWN (the company withdrew).
+  finalDecision String?
+  decidedAt     DateTime?
+  decisionNote  String?
+  decisionById  String?
+  /// How the company turned out, kept up to date by the partners (feeds GAIA's track record).
+  outcome          PortfolioOutcome?
+  outcomeNotes     String?
+  outcomeUpdatedAt DateTime?
+  /// Embedding of the company profile, for retrieval by meaning (empty when no embedding provider is set).
+  embedding     Float[]    @default([])
+  embeddingKey  String?
   createdAt     DateTime   @default(now())
   updatedAt     DateTime   @updatedAt
 
@@ -275,6 +287,13 @@ model Analysis {
   confirmedById  String?
   /// Why a PAUSED analysis is paused: "anthropic_credit" (GAIA's account) or "credit_limit" (the person's allowance).
   pauseReason    String?
+  /// Version of the prompts and output formats used (hash), and of the whole configuration (models, effort, prompts, retrieval).
+  promptVersion  String?
+  configKey      String?
+  /// Reliability of the web sources behind the research, by tier (see src/lib/ai/sources.ts).
+  sourceQuality  Json?
+  /// Registry data consulted (ClinicalTrials.gov, openFDA, PubMed), as given to the research and the memo.
+  registryData   String?
   error          String?
   createdById    String?
   createdAt      DateTime        @default(now())
@@ -284,6 +303,7 @@ model Analysis {
   deal      Deal  @relation(fields: [dealId], references: [id], onDelete: Cascade)
   createdBy User? @relation(fields: [createdById], references: [id])
   feedback  AnalysisFeedback[]
+  grades    MemoGrade[]
 
   @@unique([dealId, version])
   @@index([status])
@@ -342,6 +362,8 @@ model PortfolioCompany {
   verified     Boolean          @default(false)
   /// true = maintained by the seed (refreshed on deploy) until a partner edits it.
   seeded       Boolean          @default(false)
+  embedding    Float[]          @default([])
+  embeddingKey String?
   createdAt    DateTime         @default(now())
   updatedAt    DateTime         @updatedAt
 }
@@ -387,6 +409,8 @@ model AnalysisFeedback {
   /// Which future deals the lesson applies to.
   appliesTo               String?
   interpretedAt           DateTime?
+  /// The reviewer's grades on the memo rubric (1-5 per criterion, see src/lib/ai/rubric.ts).
+  rubric                  Json?
   createdAt               DateTime        @default(now())
 
   analysis Analysis @relation(fields: [analysisId], references: [id], onDelete: Cascade)
@@ -449,6 +473,8 @@ model HistoricalDeal {
   seeded            Boolean            @default(false)
   ingestError       String?
   createdById       String?
+  embedding         Float[]            @default([])
+  embeddingKey      String?
   createdAt         DateTime           @default(now())
   updatedAt         DateTime           @updatedAt
 
@@ -471,6 +497,8 @@ model Exemplar {
   memo              Json
   partnerCommentary String
   active            Boolean  @default(true)
+  embedding         Float[]  @default([])
+  embeddingKey      String?
   createdById       String?
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
@@ -508,6 +536,17 @@ model BacktestRun {
   completed   Int            @default(0)
   metrics     Json?
   error       String?
+  /// Times each past deal is screened, to measure how consistent the calls and scores are.
+  repeats     Int            @default(1)
+  /// Run through the Message Batches API (half price, results within 24 hours).
+  useBatch    Boolean        @default(false)
+  /// Grade each memo on the rubric with the automated grader.
+  gradeMemos  Boolean        @default(true)
+  /// { phase: "memos" | "grades", batchId } while a batch is in flight, so a restart picks it up.
+  batchState  Json?
+  promptVersion String?
+  configKey   String?
+  costUsd     Float?
   createdById String?
   createdAt   DateTime       @default(now())
   completedAt DateTime?
@@ -524,6 +563,11 @@ model BacktestResult {
   aiScore          Int?
   agree            Boolean?
   memo             Json?
+  /// Which repeat of the deal this is (0, 1, 2).
+  attempt          Int      @default(0)
+  /// The automated grader's rubric grades, and their average (1-5).
+  grade            Json?
+  gradeScore       Float?
   error            String?
   createdAt        DateTime @default(now())
 
@@ -534,6 +578,20 @@ model BacktestResult {
 }
 
 /// Partner-editable firm parameters injected into the analyst's instructions.
+/// The automated grader's grades of a live memo, compared with partners' rubric grades.
+model MemoGrade {
+  id            String   @id @default(cuid())
+  analysisId    String
+  graderVersion String
+  scores        Json
+  overall       Float
+  createdAt     DateTime @default(now())
+
+  analysis Analysis @relation(fields: [analysisId], references: [id], onDelete: Cascade)
+
+  @@index([analysisId])
+}
+
 model FirmSetting {
   key         String   @id
   value       String

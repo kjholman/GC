@@ -16,6 +16,7 @@ import { processKnowledgeFile, storeKnowledgeFile } from "../knowledge/files";
 import { MemoSchema, SCORE_DIMENSIONS, normaliseMemo, type Memo } from "../ai/schema";
 import { FIRM_SETTINGS, getFirmSettings } from "./settings";
 import { expectedFor, generatePrincipleSuggestions, ingestHistoricalDeal, runBacktest, trainingSnapshot } from "./engine";
+import { gradeUngraded } from "../ai/grader";
 
 export type TrainState = { ok: boolean; error?: string; message?: string };
 
@@ -315,6 +316,9 @@ export async function startBacktestAction(_: TrainState, fd: FormData): Promise<
   const blocked = await creditBlock(user.id);
   if (blocked) return { ok: false, error: blocked };
   const limit = Math.min(200, Math.max(1, Number(str(fd, "limit") ?? 25)));
+  const repeats = Math.min(3, Math.max(1, Number(str(fd, "repeats") ?? 1) || 1));
+  const useBatch = fd.get("batch") === "on";
+  const gradeMemos = fd.get("grade") !== "off";
   const candidates = await db.historicalDeal.findMany({
     where: { ingestStatus: "READY", deckData: { not: null } },
     select: { id: true, decision: true },
@@ -332,9 +336,16 @@ export async function startBacktestAction(_: TrainState, fd: FormData): Promise<
     data: {
       label: str(fd, "label") ?? `Backtest ${new Date().toLocaleDateString("en-CA")}`,
       config: snapshot,
-      total: sample.length,
+      configKey: snapshot.configKey,
+      promptVersion: snapshot.promptVersion,
+      repeats,
+      useBatch,
+      gradeMemos,
+      total: sample.length * repeats,
       createdById: user.id,
-      results: { create: sample.map((c) => ({ historicalDealId: c.id, expected: expectedFor(c.decision) })) },
+      results: {
+        create: sample.flatMap((c) => Array.from({ length: repeats }, (_, attempt) => ({ historicalDealId: c.id, expected: expectedFor(c.decision), attempt }))),
+      },
     },
   });
   await audit("training.backtest_started", { userId: user.id, entity: "BacktestRun", entityId: run.id });
@@ -416,4 +427,26 @@ export async function attachDeckAction(id: string, _: TrainState, fd: FormData):
   revalidatePath("/training/archive");
   revalidatePath("/training/backtests");
   return { ok: true, message: "Deck attached. This deal can now be used in accuracy tests." };
+}
+
+// ─── Automated grader check ─────────────────────────────────────────────────
+
+/** Grades the partner-reviewed memos the current grader has not graded yet, to measure agreement. */
+export async function gradeForCheckAction(): Promise<TrainState> {
+  const user = await requireRole("PARTNER");
+  const blocked = await creditBlock(user.id);
+  if (blocked) return { ok: false, error: blocked };
+  const n = await withMeter({ purpose: "grader check", userId: user.id }, () => gradeUngraded(25));
+  await audit("training.grader_checked", { userId: user.id, entity: "MemoGrade", entityId: "-", meta: { graded: n } });
+  revalidatePath("/training/backtests");
+  return { ok: true, message: n ? `Graded ${n} memo${n === 1 ? "" : "s"}.` : "Every partner-graded memo is already graded." };
+}
+
+/** Stops a running accuracy test (a batch in flight is cancelled). Finished screenings are kept. */
+export async function stopBacktestAction(runId: string): Promise<TrainState> {
+  const user = await requireRole("PARTNER");
+  await db.backtestRun.update({ where: { id: runId }, data: { status: "FAILED", error: "Stopped by a partner." } });
+  await audit("training.backtest_stopped", { userId: user.id, entity: "BacktestRun", entityId: runId });
+  revalidatePath(`/training/backtests/${runId}`);
+  return { ok: true };
 }

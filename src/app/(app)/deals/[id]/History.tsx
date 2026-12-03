@@ -1,5 +1,6 @@
 import Link from "next/link";
 import type { Memo } from "@/lib/ai/schema";
+import { TIER_LABEL, hostOf, type SourceQuality } from "@/lib/ai/sources";
 import { Card, REC_META, SectionTitle, cx, fmtDate } from "@/components/ui";
 import { Paged } from "@/components/Pager";
 
@@ -298,5 +299,45 @@ export function PassReasons({ memo }: { memo: Memo }) {
         ))}
       </ol>
     </section>
+  );
+}
+
+/** How reliable the web sources behind this analysis are, by tier. */
+export function SourceQualityCard({ quality }: { quality: SourceQuality | null }) {
+  if (!quality || !quality.total) return null;
+  const pctOf = (n: number) => Math.round((n / quality.total) * 100);
+  const tiers = (["1", "2", "3"] as const).map((t) => ({ t, n: quality.byTier[t] ?? 0 }));
+  const tone = quality.reliableShare >= 0.6 ? "bg-pos" : quality.reliableShare >= 0.35 ? "bg-warn" : "bg-neg";
+  return (
+    <Card>
+      <SectionTitle eyebrow="Source quality" title={`${Math.round(quality.reliableShare * 100)}% of web sources are primary or established`} />
+      <div className="flex h-2.5 overflow-hidden rounded-full bg-mist" aria-hidden>
+        {tiers.map(({ t, n }) => n > 0 && <div key={t} className={t === "1" ? "bg-navy-700" : t === "2" ? "bg-brand-400" : "bg-line-strong"} style={{ width: `${pctOf(n)}%` }} />)}
+      </div>
+      <dl className="mt-3 grid gap-1.5 text-[13px] sm:grid-cols-3">
+        {tiers.map(({ t, n }) => (
+          <div key={t} className="flex items-start gap-2">
+            <span className={cx("mt-1.5 h-2 w-2 shrink-0 rounded-full", t === "1" ? "bg-navy-700" : t === "2" ? "bg-brand-400" : "bg-line-strong")} />
+            <div><dt className="text-ink-soft">{TIER_LABEL[Number(t) as 1 | 2 | 3]}</dt><dd className="font-medium text-navy-900">{n} source{n === 1 ? "" : "s"}</dd></div>
+          </div>
+        ))}
+      </dl>
+      {quality.weakAreas.length > 0 && (
+        <p className="mt-4 text-[13px] text-ink-soft"><span className={cx("mr-2 inline-block h-2 w-2 rounded-full", tone)} />Research areas resting only on other sources: {quality.weakAreas.join(", ")}.</p>
+      )}
+      {quality.weakClaims.length > 0 && (
+        <div className="mt-4">
+          <div className="text-[12px] font-semibold uppercase tracking-[0.1em] text-muted">Claims to confirm from a primary source</div>
+          <ul className="mt-2 space-y-1.5 text-[13px]">
+            {quality.weakClaims.map((c) => (
+              <li key={c.id} className="text-ink-soft">
+                <span className="font-mono text-[11.5px] text-muted">{c.id}</span> {c.claim}{" "}
+                <a href={c.url} target="_blank" rel="noreferrer" className="text-navy-700 hover:underline">{hostOf(c.url)}</a>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </Card>
   );
 }

@@ -5,7 +5,7 @@ import { after } from "next/server";
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
-import type { AnalysisTrigger, DealStatus, DocumentKind } from "@prisma/client";
+import type { AnalysisTrigger, DealStatus, DocumentKind, PortfolioOutcome } from "@prisma/client";
 import { Prisma } from "@prisma/client";
 import { maybeSuggestPrinciples } from "../training/engine";
 import { inspectLogo } from "./logo";
@@ -13,6 +13,9 @@ import { db } from "../db";
 import { FEEDBACK_AREA_IDS, FEEDBACK_AREA_LABEL } from "../feedback/options";
 import { interpretFeedback } from "../feedback/interpret";
 import { withMeter } from "../ai/usage";
+import { rubricFromForm } from "../ai/rubric";
+import { gradeAnalysis } from "../ai/grader";
+import { FINAL_DECISIONS, FINAL_DECISION_LABEL, OUTCOMES, OUTCOME_LABEL } from "./decisionOptions";
 import { creditBlock } from "../credits/limits";
 import { describeEstimate, estimateAnalysisCost } from "../ai/estimate";
 import { audit } from "../audit";
@@ -387,6 +390,57 @@ export async function updateStatusAction(dealId: string, _: ActionState, formDat
   return { ok: true };
 }
 
+/**
+ * Records what the firm finally decided on a deal and how the company turned out.
+ * Partners only. Decided deals join GAIA's precedents and its track record.
+ */
+export async function recordDecisionAction(dealId: string, _: ActionState, formData: FormData): Promise<ActionState> {
+  const user = await requireRole("PARTNER");
+  const decision = String(formData.get("finalDecision") ?? "");
+  const outcome = String(formData.get("outcome") ?? "UNKNOWN");
+  const note = String(formData.get("decisionNote") ?? "").trim().slice(0, 2000) || null;
+  const outcomeNotes = String(formData.get("outcomeNotes") ?? "").trim().slice(0, 1000) || null;
+  const decidedOn = String(formData.get("decidedAt") ?? "");
+  if (decision && !FINAL_DECISIONS.some((d) => d.id === decision)) return { ok: false, error: "Choose what the firm decided." };
+  if (!OUTCOMES.some((o) => o.id === outcome)) return { ok: false, error: "Choose how the company turned out." };
+  const deal = await db.deal.findUnique({ where: { id: dealId }, select: { finalDecision: true, outcome: true, status: true, decidedAt: true } });
+  if (!deal) return { ok: false, error: "Deal not found." };
+  const decidedAt = !decision ? null : decidedOn && !Number.isNaN(Date.parse(decidedOn)) ? new Date(decidedOn) : (deal.decidedAt ?? new Date());
+  const changedOutcome = outcome !== (deal.outcome ?? "UNKNOWN");
+  // The deal's stage follows an investment; a pass closes it.
+  const status: DealStatus | undefined =
+    decision === "INVESTED" ? "INVESTED" : decision && decision !== "INVESTED" && !["REJECTED", "ARCHIVED"].includes(deal.status) ? "REJECTED" : undefined;
+  await db.$transaction([
+    db.deal.update({
+      where: { id: dealId },
+      data: {
+        finalDecision: decision || null,
+        decidedAt,
+        decisionNote: note,
+        decisionById: decision ? user.id : null,
+        outcome: outcome as PortfolioOutcome,
+        outcomeNotes,
+        ...(changedOutcome ? { outcomeUpdatedAt: new Date() } : {}),
+        ...(status ? { status } : {}),
+      },
+    }),
+    db.activity.create({
+      data: {
+        dealId,
+        userId: user.id,
+        type: "deal.decision",
+        message: decision
+          ? `Recorded the firm's decision: ${FINAL_DECISION_LABEL[decision].toLowerCase()}${outcome !== "UNKNOWN" ? `; outcome: ${OUTCOME_LABEL[outcome].toLowerCase()}` : ""}${note ? `: “${note.slice(0, 200)}”` : ""}.`
+          : "Cleared the firm's recorded decision.",
+      },
+    }),
+  ]);
+  await audit("deal.decision_recorded", { userId: user.id, entity: "Deal", entityId: dealId, meta: { decision: decision || null, outcome } });
+  revalidatePath("/deals/[id]", "page");
+  revalidatePath("/training/track-record");
+  return { ok: true };
+}
+
 export async function addNoteAction(dealId: string, _: ActionState, formData: FormData): Promise<ActionState> {
   const user = await requireUser();
   const note = String(formData.get("note") ?? "").trim().slice(0, 5000);
@@ -425,6 +479,7 @@ export async function submitFeedbackAction(analysisId: string, _: ActionState, f
   const analysis = await db.analysis.findUnique({ where: { id: analysisId }, select: { dealId: true, version: true } });
   if (!analysis) return { ok: false, error: "Analysis not found." };
   const labels = areas.map((a) => FEEDBACK_AREA_LABEL[a]);
+  const rubric = rubricFromForm(formData);
   const created = await db.analysisFeedback.create({
     data: {
       analysisId,
@@ -433,6 +488,7 @@ export async function submitFeedbackAction(analysisId: string, _: ActionState, f
       areas,
       correctedRecommendation: corrected && ["REJECT", "PENDING_INFO", "ADVANCE_TO_DILIGENCE"].includes(corrected) ? corrected : null,
       comment: comment || (labels.length ? labels.join("; ") : "Agree with the analysis."),
+      rubric: rubric ?? undefined,
     },
   });
   // Turn the review into a lesson for future analyses, in the background.
@@ -440,6 +496,12 @@ export async function submitFeedbackAction(analysisId: string, _: ActionState, f
     // Skipped quietly if the reviewer has no AI credit left: the review itself is saved either way.
     if (await creditBlock(user.id)) return;
     await withMeter({ purpose: "feedback lessons", analysisId, userId: user.id }, () => interpretFeedback(created.id));
+    // A partner's rubric grades are only useful for checking the automated grader if it has graded the same memo.
+    if (rubric) {
+      await withMeter({ purpose: "grader check", analysisId, userId: user.id }, () => gradeAnalysis(analysisId)).catch((err) =>
+        console.error("[feedback] could not grade the memo for the grader check", err),
+      );
+    }
     // Feed the Training Studio: every few reviews, look for patterns worth a new principle.
     await withMeter({ purpose: "principle suggestions", userId: user.id }, () => maybeSuggestPrinciples()).catch((err) =>
       console.error("[feedback] could not look for principle suggestions", err),

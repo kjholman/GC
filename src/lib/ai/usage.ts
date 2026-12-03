@@ -57,9 +57,12 @@ export const currentAnalysisId = () => store.getStore()?.analysisId ?? null;
 /** The person whose AI credit the current withMeter() scope uses, if any. */
 export const currentUserId = () => store.getStore()?.userId ?? null;
 
+/** The Message Batches API bills every token at half the standard rate. */
+export const BATCH_PRICE_MULTIPLIER = 0.5;
+
 /** Records one API response. Never throws. */
-export function recordUsage(model: string, usage: Anthropic.Beta.BetaUsage, step: string) {
-  const usd = costOf(model, usage);
+export function recordUsage(model: string, usage: Anthropic.Beta.BetaUsage, step: string, opts: { batch?: boolean } = {}) {
+  const usd = costOf(model, usage) * (opts.batch ? BATCH_PRICE_MULTIPLIER : 1);
   const m = store.getStore();
   if (m) m.usd += usd;
   void db.aiUsage
