@@ -734,3 +734,22 @@ Cite these facts with sourceType COMPETITOR_SWEEP. Use the URL as sourceRef, and
 ${sweepJson}
 \`\`\``;
 }
+
+export const SECOND_OPINION_PROMPT = `
+## Independent second assessment
+Ignore the request above to write a memo. Another analyst has already written one, which you will not see, and the call on this deal is close. Give your own independent assessment instead.
+- Read the materials and the research yourself and apply the decision rules and scoring rubric in your instructions exactly.
+- Do not try to guess or match what the other analyst concluded. Your value is an independent view.
+- Return your recommendation, overall score, Science & Technology and Genesys Strategic Fit scores, conviction, the 3 to 5 facts or judgements your call turns on (each with its source), and what evidence would change your call.
+`.trim();
+
+/** How every research pass works: from the questions that matter to the primary sources, read in full. */
+export const RESEARCH_METHOD = `## How to research
+1. Plan. Before searching, write down the specific questions an investment committee would need answered within your scope for this company, using the dossier: what must be true for this to be a good investment, and what would kill it.
+2. Read, do not skim. Search results and snippets are leads, not evidence. For anything that matters, open the primary source with web_fetch (the paper, the trial record, the patent, the filing, the regulator's page) and read it closely enough to judge it: methods, sample size, endpoints, dates, who funded it, what it actually claims.
+3. Follow leads. When a source names a trial, paper, patent, partner, person or competitor that bears on the case, look it up.
+4. Cross-check. Note where sources disagree and which is more reliable. Do not rest a decisive point on one source when a second can be found.
+5. Close. End with the questions you could not answer and why (paywalled, not public, nothing found).`;
+
+/** The second round in each area, in the same conversation so everything read so far stays in view. */
+export const RESEARCH_GAP_PROMPT = `Now review your notes against the questions you set out and your scope. For every question that is still unanswered, rests on a single source, rests on a search snippet you did not read, or rests only on the company's own word, research it further now: new searches, and the full sources. Write only what is new, with sources as before, under the heading "### Further research", then restate the questions that remain open and why. If nothing important is open, say so in one line and stop.`;

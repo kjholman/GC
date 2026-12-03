@@ -21,7 +21,8 @@ import { StepLog, asSteps } from "./StepLog";
 import { CopyButton } from "./CopyButton";
 import { DecisionPanel, FeedbackPanel, FollowUpPanel, NoteForm, RerunButton, SignOffPanel, StatusPanel, ResumeButton } from "./DealActions";
 import { EvidenceProvider } from "./Evidence";
-import { EvidenceLedger, VerificationBanner } from "./Verification";
+import { EvidenceLedger, SecondOpinionCard, VerificationBanner } from "./Verification";
+import type { SecondOpinionRecord } from "@/lib/ai/second";
 import { CompetitorsView } from "./Competitors";
 import type { VerificationReport } from "@/lib/ai/verify";
 import type { SourceQuality } from "@/lib/ai/sources";
@@ -363,6 +364,7 @@ export default async function DealPage({ params, searchParams }: PageProps<"/dea
             <div className="mb-8">
               <VerificationBanner report={report} signedOff={signedOff ? { by: signedOff.by, at: signedOff.at } : null} />
             </div>
+            {shown?.secondOpinion ? <div className="mb-8"><SecondOpinionCard memo={memo} second={shown.secondOpinion as unknown as SecondOpinionRecord} /></div> : null}
             {isLatestShown && (deal.status === "PENDING_INFO" || memo.recommendation === "PENDING_INFO") && memo.informationRequests.length > 0 && (
               <div className="mb-8"><FounderAsk memo={memo} hasEmail={memo.recommendation !== "REJECT" && !!memo.founderEmail.body.trim()} /></div>
             )}

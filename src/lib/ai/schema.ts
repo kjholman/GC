@@ -478,3 +478,15 @@ export const CompetitorSweepSchema = z.object({
   gaps: z.string().describe("What could not be found or verified."),
 });
 export type CompetitorSweep = z.infer<typeof CompetitorSweepSchema>;
+
+/** An independent second assessment of a borderline deal, made without seeing the memo. */
+export const SecondOpinionSchema = z.object({
+  recommendation: z.enum(["REJECT", "PENDING_INFO", "ADVANCE_TO_DILIGENCE"]),
+  overallScore: z.number().int().describe("0-100, consistent with the decision bands"),
+  scienceScore: z.number().int().describe("Science & Technology, 1-10"),
+  fitScore: z.number().int().describe("Genesys Strategic Fit, 1-10"),
+  conviction: z.enum(["LOW", "MEDIUM", "HIGH"]),
+  decisiveFactors: z.array(z.string()).describe("The 3 to 5 facts or judgements your call turns on, most important first, each one sentence with its source."),
+  whatWouldChangeIt: z.string().describe("One or two sentences: what evidence would change your call."),
+});
+export type SecondOpinion = z.infer<typeof SecondOpinionSchema>;

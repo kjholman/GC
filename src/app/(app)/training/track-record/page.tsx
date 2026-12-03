@@ -24,7 +24,7 @@ export default async function TrackRecordPage() {
         <>
           <div className="grid grid-cols-1 gap-px overflow-hidden rounded-lg border border-line bg-line sm:grid-cols-2 lg:grid-cols-4">
             {[
-              ["Agreement with the firm", pct(tr.agreement), `${tr.decided} decided deal${tr.decided === 1 ? "" : "s"}`],
+              ["Agreement with the firm", pct(tr.agreement), `${tr.decided} decided deal${tr.decided === 1 ? "" : "s"}${tr.agreementRange ? ` · likely between ${pct(tr.agreementRange[0])} and ${pct(tr.agreementRange[1])}` : ""}`],
               ["Leaning", tr.lean ?? "Not yet", tr.lean ? `More positive ${tr.tooOptimistic} · more negative ${tr.tooPessimistic}` : `Shown from 4 decided deals (${tr.decided} so far)`],
               ["Missed successes", tr.hindsight.missedWinners, "Companies that later succeeded which GAIA would have declined"],
               ["Failures avoided", tr.hindsight.avoidedFailures, `${tr.hindsight.backedFailures} failure${tr.hindsight.backedFailures === 1 ? "" : "s"} it backed · ${tr.hindsight.known} outcomes known`],
@@ -36,6 +36,40 @@ export default async function TrackRecordPage() {
               </div>
             ))}
           </div>
+          <Card pad={false}>
+            <div className="px-6 pt-6">
+              <SectionTitle eyebrow="Calibration" title="Do higher scores mean better deals?" />
+              <p className="-mt-2 mb-4 text-[12.5px] text-ink-soft">
+                Each row groups the decided deals by GAIA&rsquo;s score. If the scores are meaningful, the firm pursues more of the higher-scoring deals and more of them succeed. With few deals in a row, treat the figures as indications only.
+              </p>
+            </div>
+            <div className="overflow-x-auto border-t border-line">
+              <table className="w-full text-left text-[13px]">
+                <thead>
+                  <tr className="border-b border-line text-[11px] uppercase tracking-[0.12em] text-muted">
+                    <th className="py-3 pr-4 pl-6 font-semibold">GAIA score</th>
+                    <th className="px-4 py-3 font-semibold">Deals</th>
+                    <th className="px-4 py-3 font-semibold">Firm pursued</th>
+                    <th className="px-4 py-3 font-semibold">Invested</th>
+                    <th className="px-4 py-3 font-semibold">Later succeeded</th>
+                    <th className="px-4 py-3 font-semibold">Later failed</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line tabular">
+                  {tr.calibration.map((b) => (
+                    <tr key={b.band}>
+                      <td className="py-3 pr-4 pl-6 font-medium text-navy-900">{b.band}</td>
+                      <td className="px-4 py-3">{b.n}</td>
+                      <td className="px-4 py-3">{b.n ? `${b.pursued} (${pct(b.pursued / b.n)})` : <span className="text-muted">n/a</span>}</td>
+                      <td className="px-4 py-3">{b.n ? b.invested : <span className="text-muted">n/a</span>}</td>
+                      <td className="px-4 py-3">{b.n ? b.successes : <span className="text-muted">n/a</span>}</td>
+                      <td className="px-4 py-3">{b.n ? b.failures : <span className="text-muted">n/a</span>}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Card>
           <Card pad={false}>
             <div className="px-6 pt-6"><SectionTitle eyebrow="Case by case" title="GAIA's call, the firm's decision, the outcome" /></div>
             <div className="overflow-x-auto border-t border-line">

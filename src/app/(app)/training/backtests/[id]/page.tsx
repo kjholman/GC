@@ -10,6 +10,25 @@ import { formatUsd } from "@/lib/ai/usage";
 import { StopBacktest } from "../GraderActions";
 
 const pct = (x: number | null | undefined) => (x == null ? "n/a" : `${Math.round(x * 100)}%`);
+
+/** The known-companies note: how many companies the model already knew, and the fair agreement figure. */
+function recognitionText(r: NonNullable<BacktestMetrics["recognition"]>): string {
+  const parts = [
+    r.recognised
+      ? `GAIA already knew what became of ${r.recognised} of the ${r.checked} companies, so its calls on those may reflect memory rather than judgement.`
+      : `GAIA did not recognise any of the ${r.checked} companies, so the calls reflect judgement on the materials.`,
+  ];
+  const u = r.unrecognised;
+  if (u.n > 0) {
+    const range = u.range ? ` (likely between ${pct(u.range[0])} and ${pct(u.range[1])})` : "";
+    const known = r.recognised && r.recognisedAgreement != null ? `, against ${pct(r.recognisedAgreement)} on the ones it knew` : "";
+    parts.push(`On the companies it did not recognise, agreement was ${pct(u.agreement)} over ${u.n} screenings${range}${known}.`);
+  } else if (r.recognised) {
+    parts.push("There is no fair agreement figure from this test: add past deals involving less well-known companies.");
+  }
+  parts.push("The ranges show how far the true figure could be from this sample; they narrow as more past deals are added.");
+  return parts.join(" ");
+}
 const delta = (now: number | null | undefined, then: number | null | undefined, scale = 100, unit = " pts") =>
   now == null || then == null ? null : `${now >= then ? "+" : ""}${Math.round((now - then) * scale)}${unit}`;
 
@@ -77,7 +96,7 @@ export default async function BacktestRunPage({ params }: PageProps<"/training/b
         <>
           <div className="grid grid-cols-1 gap-px overflow-hidden rounded-lg border border-line bg-line sm:grid-cols-2 lg:grid-cols-4">
             {[
-              ["Agreement with partners", `${Math.round(m.agreement * 100)}%`, `${m.scored} screenings${pm ? ` · ${delta(m.agreement, pm.agreement) ?? ""} vs previous test` : ""}`],
+              ["Agreement with partners", `${Math.round(m.agreement * 100)}%`, `${m.scored} screenings${m.agreementRange ? ` · likely between ${pct(m.agreementRange[0])} and ${pct(m.agreementRange[1])}` : ""}${pm ? ` · ${delta(m.agreement, pm.agreement) ?? ""} vs previous test` : ""}`],
               ["Separation", m.auc != null ? pct(m.auc) : "n/a", `Chance a deal the firm pursued scores above one it declined (50% is chance)${pm?.auc != null && m.auc != null ? ` · ${delta(m.auc, pm.auc)}` : ""}`],
               ["Memo grade", m.grades ? `${m.grades.mean.toFixed(1)}/5` : "n/a", m.grades ? `Automated grader, ${m.grades.n} memos${pm?.grades ? ` · ${delta(m.grades.mean, pm.grades.mean, 10, "")}` : ""}` : "Not graded"],
               ["Consistency", m.consistency ? pct(1 - m.consistency.flipRate) : "n/a", m.consistency ? `Same call on every repeat · scores vary by ${Math.round(m.consistency.meanSpread)} points on average` : "Screen each deal twice to measure"],
@@ -93,6 +112,15 @@ export default async function BacktestRunPage({ params }: PageProps<"/training/b
               </div>
             ))}
           </div>
+
+          {m.recognition ? (
+            <div className={`rounded-lg border px-6 py-4 text-[13px] leading-relaxed text-ink-soft ${m.recognition.recognised ? "border-[#efdcb4] bg-warn-bg" : "border-line bg-paper"}`}>
+              <span className="font-medium text-ink">Known companies. </span>
+              {recognitionText(m.recognition)}
+            </div>
+          ) : m.agreementRange ? (
+            <p className="text-[12.5px] text-muted">The range under agreement shows how far the true figure could be from this sample of {m.scored} screenings. It narrows as more past deals are added.</p>
+          ) : null}
 
           <div className="grid grid-cols-1 gap-8 lg:grid-cols-2">
             <Card>

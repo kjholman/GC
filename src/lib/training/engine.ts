@@ -16,6 +16,7 @@ import { coverageNote, prepareFiles, type PreparedFiles } from "../ai/files";
 import { SuggestionsSchema } from "../ai/schema";
 import { SUGGEST_PRINCIPLES_PROMPT } from "../ai/prompts";
 import { findPrecedents } from "./retrieval";
+import { markRecognition, wilson } from "./recognition";
 
 // ─── Historical deal ingestion ──────────────────────────────────────────────
 
@@ -98,6 +99,18 @@ export function agrees(expected: string, ai: string) {
 export type BacktestMetrics = {
   scored: number;
   agreement: number;
+  /** 95% range for agreement, given how few deals were scored. */
+  agreementRange?: [number, number] | null;
+  /**
+   * Agreement split by whether the model already knew what became of the company.
+   * Agreement on deals it did not recognise is the fair measure.
+   */
+  recognition?: {
+    checked: number;
+    recognised: number;
+    unrecognised: { n: number; agreement: number; range: [number, number] | null };
+    recognisedAgreement: number | null;
+  } | null;
   confusion: Record<string, Record<string, number>>;
   missedWinners: string[];
   avoidedLosses: string[];
@@ -131,6 +144,7 @@ type MetricRow = {
   aiRecommendation: string | null;
   aiScore: number | null;
   agree: boolean | null;
+  recognised?: boolean | null;
   memo?: unknown;
   grade?: unknown;
   gradeScore?: number | null;
@@ -207,9 +221,24 @@ export function computeMetrics(rows: MetricRow[]): BacktestMetrics {
       }
     : null;
 
+  const agreed = (xs: MetricRow[]) => xs.filter((r) => r.agree).length;
+  const checked = done.filter((r) => typeof r.recognised === "boolean");
+  const known = checked.filter((r) => r.recognised);
+  const unknown = checked.filter((r) => !r.recognised);
+  const recognition: BacktestMetrics["recognition"] = checked.length
+    ? {
+        checked: new Set(checked.map((r) => r.historicalDealId)).size,
+        recognised: new Set(known.map((r) => r.historicalDealId)).size,
+        unrecognised: { n: unknown.length, agreement: unknown.length ? agreed(unknown) / unknown.length : 0, range: wilson(agreed(unknown), unknown.length) },
+        recognisedAgreement: known.length ? agreed(known) / known.length : null,
+      }
+    : null;
+
   return {
     scored: done.length,
-    agreement: done.length ? done.filter((r) => r.agree).length / done.length : 0,
+    agreement: done.length ? agreed(done) / done.length : 0,
+    agreementRange: wilson(agreed(done), done.length),
+    recognition,
     confusion,
     missedWinners: names(done.filter((r) => r.deal.decision === "INVESTED" && ["IPO", "ACQUIRED", "MERGED"].includes(r.deal.outcome) && r.aiRecommendation === "REJECT")),
     avoidedLosses: names(done.filter((r) => r.deal.decision === "INVESTED" && r.deal.outcome === "WOUND_DOWN" && r.aiRecommendation === "REJECT")),
@@ -294,6 +323,7 @@ async function stopped(runId: string) {
 }
 
 async function finishRun(runId: string) {
+  await markRecognition(runId);
   const rows = await db.backtestResult.findMany({
     where: { runId },
     include: { historicalDeal: { select: { companyName: true, decision: true, outcome: true, sector: true } } },

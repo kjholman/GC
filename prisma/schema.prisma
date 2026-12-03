@@ -21,15 +21,15 @@ enum Role {
 /// A user exists only if an administrator has allow-listed their email.
 /// There are no passwords: sign-in is a one-time code sent to this address.
 model User {
-  id          String    @id @default(cuid())
-  email       String    @unique
-  name        String?
-  title       String?
-  role        Role      @default(ANALYST)
-  active      Boolean   @default(true)
-  createdAt   DateTime  @default(now())
-  updatedAt   DateTime  @updatedAt
-  lastLoginAt DateTime?
+  id             String    @id @default(cuid())
+  email          String    @unique
+  name           String?
+  title          String?
+  role           Role      @default(ANALYST)
+  active         Boolean   @default(true)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  lastLoginAt    DateTime?
   /// AI credit allowance in US$ (null = no limit). Spending counts from creditSince.
   creditLimitUsd Float?
   /// When the current allowance started counting (set when a limit is first set or refilled).
@@ -37,14 +37,14 @@ model User {
   /// Cut off from AI work entirely, whatever the allowance.
   creditCutOff   Boolean   @default(false)
 
-  sessions      Session[]
-  feedback      AnalysisFeedback[]
-  signInLinks   SignInLink[]
-  dealsOwned    Deal[]       @relation("DealOwner")
-  documents     Document[]
-  analyses      Analysis[]
-  activities    Activity[]
-  auditEntries  AuditLog[]
+  sessions     Session[]
+  feedback     AnalysisFeedback[]
+  signInLinks  SignInLink[]
+  dealsOwned   Deal[]             @relation("DealOwner")
+  documents    Document[]
+  analyses     Analysis[]
+  activities   Activity[]
+  auditEntries AuditLog[]
 }
 
 model LoginCode {
@@ -94,77 +94,77 @@ model Session {
 // ─── Deal flow ──────────────────────────────────────────────────────────────
 
 enum DealStatus {
-  SCREENING     // uploaded, first analysis running
-  PENDING_INFO  // worth pursuing, but we need more from the founders
-  DILIGENCE     // passed screening — formal due diligence
-  IC_REVIEW     // with Investment Committee
+  SCREENING // uploaded, first analysis running
+  PENDING_INFO // worth pursuing, but we need more from the founders
+  DILIGENCE // passed screening — formal due diligence
+  IC_REVIEW // with Investment Committee
   INVESTED
   REJECTED
   ARCHIVED
 }
 
 model Deal {
-  id            String     @id @default(cuid())
-  companyName   String
+  id                 String            @id @default(cuid())
+  companyName        String
   /// True while the name is a placeholder from the uploaded file; the Sharminator replaces it with the real company name.
-  autoNamed     Boolean    @default(false)
+  autoNamed          Boolean           @default(false)
   /// Set when a file is removed: analyses from before this are not reused, so nothing
   /// learned from the removed file carries into later analyses.
-  freshStartAt  DateTime?
+  freshStartAt       DateTime?
   /// Readable URL, e.g. /deals/northbridge-therapeutics. Follows the name.
-  slug          String?    @unique
+  slug               String?           @unique
   /// Company logo fetched from its website (served from our own origin).
-  logo          Bytes?
-  logoMime      String?
-  logoCheckedAt DateTime?
+  logo               Bytes?
+  logoMime           String?
+  logoCheckedAt      DateTime?
   /// true = a white logo shown on a dark tile; null = not inspected yet (older logos).
-  logoOnDark    Boolean?
+  logoOnDark         Boolean?
   /// Factual summary of the submitted materials, given to the web-research passes instead of the full deck.
   /// What the automatic logo lookup found or why it found nothing, shown on the deal.
-  logoNote        String?
+  logoNote           String?
   /// Set when the deal is a company Genesys already invested in (a follow-on decision, not a new screen).
   portfolioCompanyId String?
-  researchDossier String?
+  researchDossier    String?
   /// The documents the research dossier was built from (sorted ids), so it is rebuilt only when they change.
-  dossierDocsKey  String?
+  dossierDocsKey     String?
   /// Every piece of AI web research done for this deal, kept so later analyses reuse it:
   /// { passes: { science|founders|ip|market: { text, at } }, sweep: { notes, sweep, at } }.
-  researchStore   Json?
-  oneLiner      String?
-  sector        String?
-  modality      String?
-  stage         String?
-  location      String?
-  website       String?
-  roundSize     String?
-  contactName   String?
-  contactEmail  String?
-  source        String?
-  status        DealStatus @default(SCREENING)
+  researchStore      Json?
+  oneLiner           String?
+  sector             String?
+  modality           String?
+  stage              String?
+  location           String?
+  website            String?
+  roundSize          String?
+  contactName        String?
+  contactEmail       String?
+  source             String?
+  status             DealStatus        @default(SCREENING)
   /// AI-extracted fingerprint used to retrieve similar historical deals.
-  indication    String?
-  tags          String[]   @default([])
-  latestScore   Int?
+  indication         String?
+  tags               String[]          @default([])
+  latestScore        Int?
   /// The main reason not to pursue, from the latest memo (declined or on-hold deals).
-  keyReason     String?
+  keyReason          String?
   /// Number of finished analyses (versions) of this deal.
-  analysisCount Int        @default(0)
-  recommendation String?
-  ownerId       String?
+  analysisCount      Int               @default(0)
+  recommendation     String?
+  ownerId            String?
   /// What the firm finally decided: INVESTED, PASSED, LOST (to another investor) or WITHDRAWN (the company withdrew).
-  finalDecision String?
-  decidedAt     DateTime?
-  decisionNote  String?
-  decisionById  String?
+  finalDecision      String?
+  decidedAt          DateTime?
+  decisionNote       String?
+  decisionById       String?
   /// How the company turned out, kept up to date by the partners (feeds GAIA's track record).
-  outcome          PortfolioOutcome?
-  outcomeNotes     String?
-  outcomeUpdatedAt DateTime?
+  outcome            PortfolioOutcome?
+  outcomeNotes       String?
+  outcomeUpdatedAt   DateTime?
   /// Embedding of the company profile, for retrieval by meaning (empty when no embedding provider is set).
-  embedding     Float[]    @default([])
-  embeddingKey  String?
-  createdAt     DateTime   @default(now())
-  updatedAt     DateTime   @updatedAt
+  embedding          Float[]           @default([])
+  embeddingKey       String?
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
 
   owner      User?      @relation("DealOwner", fields: [ownerId], references: [id])
   documents  Document[]
@@ -186,23 +186,23 @@ enum DocumentKind {
 }
 
 model Document {
-  id           String       @id @default(cuid())
-  dealId       String
-  filename     String
-  mimeType     String
-  sizeBytes    Int
-  sha256       String
-  kind         DocumentKind @default(OTHER)
+  id            String       @id @default(cuid())
+  dealId        String
+  filename      String
+  mimeType      String
+  sizeBytes     Int
+  sha256        String
+  kind          DocumentKind @default(OTHER)
   /// Which analysis round introduced this document (1 = original pitch).
-  round        Int          @default(1)
-  data         Bytes
+  round         Int          @default(1)
+  data          Bytes
   /// Text extracted server-side for non-PDF formats (pptx, docx, xlsx, csv, txt).
   extractedText String?
   /// Plain text of PDFs: used to check quotes, and as a fallback for PDFs too long to read visually.
   plainText     String?
   pageCount     Int?
-  uploadedById String?
-  createdAt    DateTime     @default(now())
+  uploadedById  String?
+  createdAt     DateTime     @default(now())
 
   deal       Deal  @relation(fields: [dealId], references: [id], onDelete: Cascade)
   uploadedBy User? @relation(fields: [uploadedById], references: [id])
@@ -230,78 +230,80 @@ enum AnalysisTrigger {
 }
 
 model Analysis {
-  id             String          @id @default(cuid())
-  dealId         String
-  version        Int
-  trigger        AnalysisTrigger @default(INITIAL_SCREEN)
-  status         AnalysisStatus  @default(QUEUED)
-  progress       String?
+  id                 String          @id @default(cuid())
+  dealId             String
+  version            Int
+  trigger            AnalysisTrigger @default(INITIAL_SCREEN)
+  status             AnalysisStatus  @default(QUEUED)
+  progress           String?
   /// Progress-card stage: reading, researching, writing or checking.
-  stage          String?
+  stage              String?
   /// Work saved as it finishes (each research pass, competitor sweep, draft memo) so a
   /// stopped, failed or resumed analysis never redoes it.
-  checkpoint     Json?
+  checkpoint         Json?
   /// What the analysis consulted in the knowledge base and Training Studio.
-  contextUsed    Json?
+  contextUsed        Json?
   /// Anthropic's exact error text when an analysis fails, for troubleshooting.
-  errorDetail    String?
+  errorDetail        String?
   /// The deal's stage before this version started, restored if the version is stopped.
-  priorDealStatus DealStatus?
+  priorDealStatus    DealStatus?
   /// Live step-by-step log shown while the analysis runs: [{ at, text, kind }].
-  steps          Json            @default("[]")
+  steps              Json            @default("[]")
   /// How long each stage took: [{ stage, ms }], for the time breakdown in the history.
-  timings        Json            @default("[]")
+  timings            Json            @default("[]")
   /// Context the analyst typed when submitting (e.g. "Founders replied with CMC data").
-  analystContext String?
+  analystContext     String?
   /// The team's instructions for this run: what to focus on or do differently from earlier versions.
-  instructions   String?
+  instructions       String?
   /// Why this version was run (required for re-runs): the reason typed, new files, or a retry.
-  reason         String?
+  reason             String?
   /// true = redo the web research instead of reusing what the deal already has.
-  refreshResearch Boolean        @default(false)
-  recommendation String?
-  overallScore   Int?
-  memo           Json?
-  research       String?
+  refreshResearch    Boolean         @default(false)
+  recommendation     String?
+  overallScore       Int?
+  memo               Json?
+  research           String?
   /// Competitive landscape sweep: raw sourced notes + structured table.
-  competitorNotes String?
-  competitors     Json?
+  competitorNotes    String?
+  competitors        Json?
   /// Historical deals and exemplar memos the analyst was shown for this version.
-  precedents     Json?
+  precedents         Json?
   /// Fact-check report: deterministic checks + independent model verification.
   verification       Json?
   verificationStatus String?
-  revisions          Int       @default(0)
+  revisions          Int             @default(0)
   signedOffById      String?
   signedOffAt        DateTime?
   signOffNote        String?
-  model          String?
-  inputTokens    Int?
-  outputTokens   Int?
+  model              String?
+  inputTokens        Int?
+  outputTokens       Int?
   /// Exact AI spend for this analysis in US$, all steps included.
-  costUsd        Float?
+  costUsd            Float?
   /// Projected cost in US$ that was shown and confirmed before the run (with its breakdown), for comparison with costUsd.
-  estimateUsd    Float?
-  estimate       Json?
-  confirmedAt    DateTime?
-  confirmedById  String?
+  estimateUsd        Float?
+  estimate           Json?
+  confirmedAt        DateTime?
+  confirmedById      String?
   /// Why a PAUSED analysis is paused: "anthropic_credit" (GAIA's account) or "credit_limit" (the person's allowance).
-  pauseReason    String?
+  pauseReason        String?
   /// Version of the prompts and output formats used (hash), and of the whole configuration (models, effort, prompts, retrieval).
-  promptVersion  String?
-  configKey      String?
+  promptVersion      String?
+  configKey          String?
   /// Reliability of the web sources behind the research, by tier (see src/lib/ai/sources.ts).
-  sourceQuality  Json?
+  sourceQuality      Json?
+  /// Independent second assessment, run when the call is borderline (src/lib/ai/second.ts).
+  secondOpinion      Json?
   /// Registry data consulted (ClinicalTrials.gov, openFDA, PubMed), as given to the research and the memo.
-  registryData   String?
-  error          String?
-  createdById    String?
-  createdAt      DateTime        @default(now())
-  startedAt      DateTime?
-  completedAt    DateTime?
+  registryData       String?
+  error              String?
+  createdById        String?
+  createdAt          DateTime        @default(now())
+  startedAt          DateTime?
+  completedAt        DateTime?
 
-  deal      Deal  @relation(fields: [dealId], references: [id], onDelete: Cascade)
-  createdBy User? @relation(fields: [createdById], references: [id])
+  deal      Deal               @relation(fields: [dealId], references: [id], onDelete: Cascade)
+  createdBy User?              @relation(fields: [createdById], references: [id])
   feedback  AnalysisFeedback[]
   grades    MemoGrade[]
 
@@ -338,34 +340,34 @@ enum PortfolioOutcome {
 /// the model benchmarks new opportunities against what the firm has actually
 /// backed — and how those bets turned out.
 model PortfolioCompany {
-  id           String           @id @default(cuid())
-  name         String           @unique
-  sector       String
-  modality     String?
-  indication   String?
-  description  String
-  yearInvested Int?
-  stageAtEntry String?
-  outcome      PortfolioOutcome @default(UNKNOWN)
-  outcomeNotes String?
-  lessons      String?
-  website      String?
+  id             String           @id @default(cuid())
+  name           String           @unique
+  sector         String
+  modality       String?
+  indication     String?
+  description    String
+  yearInvested   Int?
+  stageAtEntry   String?
+  outcome        PortfolioOutcome @default(UNKNOWN)
+  outcomeNotes   String?
+  lessons        String?
+  website        String?
   /// Financials, free text so partners can write them as they think of them ("$3M across A and B").
-  checkSize    String?
-  roundSize    String?
+  checkSize      String?
+  roundSize      String?
   entryValuation String?
-  ownership    String?
-  coInvestors  String?
-  exitValue    String?
+  ownership      String?
+  coInvestors    String?
+  exitValue      String?
   returnMultiple String?
   /// false = imported from public sources and awaiting confirmation by the firm.
-  verified     Boolean          @default(false)
+  verified       Boolean          @default(false)
   /// true = maintained by the seed (refreshed on deploy) until a partner edits it.
-  seeded       Boolean          @default(false)
-  embedding    Float[]          @default([])
-  embeddingKey String?
-  createdAt    DateTime         @default(now())
-  updatedAt    DateTime         @updatedAt
+  seeded         Boolean          @default(false)
+  embedding      Float[]          @default([])
+  embeddingKey   String?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
 }
 
 model AuditLog {
@@ -527,29 +529,29 @@ enum BacktestStatus {
 }
 
 model BacktestRun {
-  id          String         @id @default(cuid())
-  label       String
-  status      BacktestStatus @default(QUEUED)
+  id            String         @id @default(cuid())
+  label         String
+  status        BacktestStatus @default(QUEUED)
   /// Snapshot of the training state used: principle/exemplar/archive counts, model, effort.
-  config      Json
-  total       Int            @default(0)
-  completed   Int            @default(0)
-  metrics     Json?
-  error       String?
+  config        Json
+  total         Int            @default(0)
+  completed     Int            @default(0)
+  metrics       Json?
+  error         String?
   /// Times each past deal is screened, to measure how consistent the calls and scores are.
-  repeats     Int            @default(1)
+  repeats       Int            @default(1)
   /// Run through the Message Batches API (half price, results within 24 hours).
-  useBatch    Boolean        @default(false)
+  useBatch      Boolean        @default(false)
   /// Grade each memo on the rubric with the automated grader.
-  gradeMemos  Boolean        @default(true)
+  gradeMemos    Boolean        @default(true)
   /// { phase: "memos" | "grades", batchId } while a batch is in flight, so a restart picks it up.
-  batchState  Json?
+  batchState    Json?
   promptVersion String?
-  configKey   String?
-  costUsd     Float?
-  createdById String?
-  createdAt   DateTime       @default(now())
-  completedAt DateTime?
+  configKey     String?
+  costUsd       Float?
+  createdById   String?
+  createdAt     DateTime       @default(now())
+  completedAt   DateTime?
 
   results BacktestResult[]
 }
@@ -568,6 +570,8 @@ model BacktestResult {
   /// The automated grader's rubric grades, and their average (1-5).
   grade            Json?
   gradeScore       Float?
+  /// Whether the model already knew what happened to the company after the decision.
+  recognised       Boolean?
   error            String?
   createdAt        DateTime @default(now())
 
@@ -601,23 +605,23 @@ model FirmSetting {
 
 /// One row per AI request, for exact spend reporting on the Administration page.
 model AiUsage {
-  id           String   @id @default(cuid())
-  createdAt    DateTime @default(now())
+  id               String   @id @default(cuid())
+  createdAt        DateTime @default(now())
   /// analysis, backtest, past-deal reading, feedback, credit check…
-  purpose      String
+  purpose          String
   /// fingerprint, research:science, memo, fact-check…
-  step         String
-  analysisId   String?
-  model        String
+  step             String
+  analysisId       String?
+  model            String
   /// All input, including the cached part counted below.
-  inputTokens  Int
-  outputTokens Int
+  inputTokens      Int
+  outputTokens     Int
   /// Input served from Anthropic's prompt cache (billed at a tenth) and input written to it.
-  cacheReadTokens  Int @default(0)
-  cacheWriteTokens Int @default(0)
-  usd          Float
+  cacheReadTokens  Int      @default(0)
+  cacheWriteTokens Int      @default(0)
+  usd              Float
   /// The person the spend counts against (who started the analysis or action).
-  userId       String?
+  userId           String?
 
   @@index([createdAt])
   @@index([analysisId])
@@ -646,8 +650,8 @@ model CreditChange {
 /// files on a portfolio company, or extra files on a past deal. Stored in
 /// chunks so there is no per-file size cap.
 model KnowledgeFile {
-  id                 String    @id @default(cuid())
-  createdAt          DateTime  @default(now())
+  id                 String   @id @default(cuid())
+  createdAt          DateTime @default(now())
   /// FIRM, PORTFOLIO or PAST_DEAL
   scope              String
   portfolioCompanyId String?
@@ -656,7 +660,7 @@ model KnowledgeFile {
   mimeType           String
   sizeBytes          BigInt
   /// READING, READY, STORED (kept for reference, nothing to read) or FAILED
-  status             String    @default("READING")
+  status             String   @default("READING")
   extractedText      String?
   /// The Sharminator's short summary, used in analyses.
   summary            String?
@@ -705,23 +709,23 @@ model KnowledgeSuggestion {
 
 /// How Genesys invests at each funding stage. GAIA benchmarks every deal's round against its stage.
 model FundingStage {
-  id             String   @id @default(cuid())
-  name           String
-  position       Int      @default(0)
+  id            String   @id @default(cuid())
+  name          String
+  position      Int      @default(0)
   /// CORE, SELECTIVE or OUT
-  scope          String   @default("CORE")
-  role           String?
-  cheque         String?
-  roundSize      String?
-  valuation      String?
-  ownership      String?
-  entryEvidence  String?
-  milestones     String?
-  redFlags       String?
-  notes          String?
-  confirmed      Boolean  @default(false)
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
+  scope         String   @default("CORE")
+  role          String?
+  cheque        String?
+  roundSize     String?
+  valuation     String?
+  ownership     String?
+  entryEvidence String?
+  milestones    String?
+  redFlags      String?
+  notes         String?
+  confirmed     Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
 }
 
 /// Server log lines (everything GAIA writes to its console), kept so they survive

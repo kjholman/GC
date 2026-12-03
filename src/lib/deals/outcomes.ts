@@ -1,6 +1,7 @@
 import "server-only";
 import { db } from "../db";
 import { similarity } from "../training/retrieval";
+import { wilson } from "../training/recognition";
 
 /**
  * The firm's final decision on each deal and how the company turned out, compared
@@ -14,6 +15,8 @@ export { FINAL_DECISIONS, FINAL_DECISION_LABEL, OUTCOMES, OUTCOME_LABEL, type Fi
 import { OUTCOME_LABEL } from "./decisionOptions";
 
 const SUCCESS = new Set(["ACQUIRED", "IPO", "MERGED"]);
+/** Score bands matching the memo's thresholds: decline below 40, request information to 59, advance from 60, strong from 75. */
+const BANDS: [string, number, number][] = [["Below 40", 0, 39], ["40 to 59", 40, 59], ["60 to 74", 60, 74], ["75 and above", 75, 100]];
 const GAIA_LABEL: Record<string, string> = { REJECT: "decline", PENDING_INFO: "request information", ADVANCE_TO_DILIGENCE: "advance" };
 
 export type TrackCase = {
@@ -45,6 +48,14 @@ export type TrackRecord = {
   tooPessimistic: number;
   lean: "optimistic" | "pessimistic" | "balanced" | null;
   hindsight: { missedWinners: number; backedFailures: number; avoidedFailures: number; known: number };
+  /** 95% range for agreement, given how few deals have been decided. */
+  agreementRange: [number, number] | null;
+  /**
+   * Whether GAIA's scores mean what they say: for each score band, how often the firm
+   * pursued the deal and how the companies turned out. Higher bands should show more
+   * pursuits and more successes.
+   */
+  calibration: { band: string; n: number; pursued: number; invested: number; successes: number; failures: number }[];
   cases: TrackCase[];
 };
 
@@ -81,11 +92,25 @@ export async function trackRecord(): Promise<TrackRecord> {
       outcome, outcomeNotes: d.outcomeNotes, decisionNote: d.decisionNote, agreed: firmPursued === gaiaPursued, hindsight,
     }];
   });
+  const pursued = (c: TrackCase) => c.finalDecision === "INVESTED" || c.reachedDiligence;
+  const calibration = BANDS.map(([band, lo, hi]) => {
+    const xs = cases.filter((c) => c.gaiaScore != null && c.gaiaScore >= lo && c.gaiaScore <= hi);
+    return {
+      band,
+      n: xs.length,
+      pursued: xs.filter(pursued).length,
+      invested: xs.filter((c) => c.finalDecision === "INVESTED").length,
+      successes: xs.filter((c) => c.outcome && SUCCESS.has(c.outcome)).length,
+      failures: xs.filter((c) => c.outcome === "WOUND_DOWN").length,
+    };
+  });
   const tooOptimistic = cases.filter((c) => !c.agreed && c.gaiaCall !== "REJECT").length;
   const tooPessimistic = cases.filter((c) => !c.agreed && c.gaiaCall === "REJECT").length;
   return {
     decided: cases.length,
     agreement: cases.length ? cases.filter((c) => c.agreed).length / cases.length : null,
+    agreementRange: wilson(cases.filter((c) => c.agreed).length, cases.length),
+    calibration,
     tooOptimistic,
     tooPessimistic,
     lean: cases.length < 4 ? null : tooOptimistic > tooPessimistic * 1.5 && tooOptimistic >= 2 ? "optimistic" : tooPessimistic > tooOptimistic * 1.5 && tooPessimistic >= 2 ? "pessimistic" : "balanced",

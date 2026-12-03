@@ -23,8 +23,10 @@ import { refreshSlug } from "../deals/slug";
 import { sendAnalysisProblem, sendAnalysisReady } from "../mailer";
 import { FEEDBACK_AREA_LABEL } from "../feedback/options";
 import { automatedChecks, correctionsBlock, modelFactCheck, sourceTexts, summarise, type Issue, type VerificationReport } from "./verify";
+import { checkQuotesOnPages, pageChecksEnabled, quoteOnPage } from "./pagecheck";
+import { borderline, compareOpinion, type SecondOpinionRecord } from "./second";
 import { FOLLOW_UP_EXTRACT_PROMPT, FollowUpSchema, applyFollowUp, claimsToCheck, followUpBudget, followUpPrompt, followUpSection, validateChecks, type FollowUpCheck } from "./followup";
-import { CompetitorSweepSchema, FingerprintSchema, MemoSchema, normaliseMemo, scoreBasis, type CompetitorSweep, type Fingerprint, type Memo } from "./schema";
+import { CompetitorSweepSchema, SecondOpinionSchema, FingerprintSchema, MemoSchema, normaliseMemo, scoreBasis, type CompetitorSweep, type Fingerprint, type Memo } from "./schema";
 
 import {
   ANALYST_PROFILE,
@@ -41,6 +43,9 @@ import {
   asOfInstruction,
   firmContextBlock,
   precedentsBlock,
+  SECOND_OPINION_PROMPT,
+  RESEARCH_METHOD,
+  RESEARCH_GAP_PROMPT,
   type CalibrationExample,
   type Precedents,
 } from "./prompts";
@@ -92,10 +97,24 @@ The registry data, if given, already lists the company's registered trials, FDA 
  */
 export function passBudget(k: Pass | "competitors", footprint: { ownTrials: number; papers: number; early: boolean } | null) {
   const thin = !!footprint && footprint.ownTrials === 0 && footprint.papers === 0 && footprint.early;
-  if (k === "competitors") return { search: 15, fetch: 8 };
-  if (k === "company" && thin) return { search: 4, fetch: 2 };
-  return { search: 8, fetch: 5 };
+  const deep = researchDepth() === "deep";
+  if (k === "competitors") return deep ? { search: 20, fetch: 12 } : { search: 15, fetch: 8 };
+  if (k === "company" && thin) return deep ? { search: 6, fetch: 3 } : { search: 4, fetch: 2 };
+  return deep ? { search: 14, fetch: 10 } : { search: 8, fetch: 5 };
 }
+
+/**
+ * How deep the web research goes. "deep" (the default): larger search and reading
+ * budgets, whole pages read rather than the first part, more thinking, and a second
+ * round in each area that goes after the questions the first round left open.
+ * "standard": the earlier, cheaper settings. RESEARCH_DEPTH chooses.
+ */
+export function researchDepth(): "deep" | "standard" {
+  return process.env.RESEARCH_DEPTH === "standard" ? "standard" : "deep";
+}
+
+/** How much of each fetched page the researcher reads: whole papers and filings when deep. */
+const pageTokens = () => (researchDepth() === "deep" ? 30_000 : 8_000);
 
 /** How much public record the company has, read from the registry block. */
 export function footprintOf(registry: string | null, stage: string | null | undefined) {
@@ -201,7 +220,7 @@ export async function fingerprint(docs: ContentBlock[]): Promise<Fingerprint> {
 }
 
 /** Agentic web research with server-side search/fetch; returns sourced notes. */
-export async function webResearch(step: string, prompt: string, input: ContentBlock[], limits: { search: number; fetch: number }): Promise<string | null> {
+export async function webResearch(step: string, prompt: string, input: ContentBlock[], limits: { search: number; fetch: number }, opts: { gapRound?: boolean } = {}): Promise<string | null> {
   // Cut off by a restart last time? Hand back the notes written so far and continue them.
   const prior = await savedPartial(step);
   if (prior) await noteResume(step, prior.length);
@@ -217,7 +236,19 @@ export async function webResearch(step: string, prompt: string, input: ContentBl
   ];
   const progress = partialRecorder(step, prior ?? "");
   try {
-    const notes = await researchTurns(step, messages, limits, progress);
+    const first = await researchTurns(step, messages, limits, progress);
+    let notes = first?.text ?? null;
+    // Second round on what the first left open, with everything read so far still in view.
+    // Skipped for small lookups and when resuming (the resume prompt already targets the gaps).
+    if (first && !prior && opts.gapRound !== false && researchDepth() === "deep" && limits.search >= 6) {
+      messages.push({ role: "assistant", content: first.content as Anthropic.Beta.BetaContentBlockParam[] }, { role: "user", content: RESEARCH_GAP_PROMPT });
+      progress.add("\n\n");
+      const more = await researchTurns(step, messages, { search: Math.ceil(limits.search / 2), fetch: Math.ceil(limits.fetch / 2) }, progress).catch((err) => {
+        console.warn(`[analyst] ${step}: further research failed, keeping the first round: ${describeError(err).slice(0, 160)}`);
+        return null;
+      });
+      if (more?.text) notes = `${notes}\n\n${more.text}`;
+    }
     return prior ? plainPunctuation(`${prior}${notes ?? ""}`.trim()) || null : notes;
   } finally {
     await progress.clear();
@@ -229,15 +260,15 @@ async function researchTurns(
   messages: Anthropic.Beta.BetaMessageParam[],
   limits: { search: number; fetch: number },
   progress: ReturnType<typeof partialRecorder>,
-): Promise<string | null> {
-  for (let turn = 0; turn < 6; turn++) {
+): Promise<{ text: string; content: Anthropic.Beta.BetaContentBlock[] } | null> {
+  for (let turn = 0; turn < 10; turn++) {
     await assertCredit();
     const stream = anthropic().beta.messages.stream({
       // Research is gathering and summarising, so it runs on the cheaper model.
       model: env.anthropicFastModel,
       max_tokens: 32000,
       thinking: { type: "adaptive" },
-      output_config: { effort: "medium" },
+      output_config: { effort: researchDepth() === "deep" ? "high" : "medium" },
       // US-only processing (see region.ts).
       inference_geo: INFERENCE_GEO,
       betas: [FALLBACK_BETA],
@@ -248,9 +279,9 @@ async function researchTurns(
       tools: [
         // Low-quality and user-generated sites are never searched (see sources.ts).
         { type: "web_search_20260209", name: "web_search", max_uses: limits.search, blocked_domains: blockedDomains() },
-        // Cap each fetched page: long pages are the biggest hidden cost in research.
+        // Pages are read whole when research is deep (papers, filings, patents); capped otherwise.
         ...(limits.fetch > 0
-          ? [{ type: "web_fetch_20260209" as const, name: "web_fetch" as const, max_uses: limits.fetch, max_content_tokens: 8000, blocked_domains: blockedDomains() }]
+          ? [{ type: "web_fetch_20260209" as const, name: "web_fetch" as const, max_uses: limits.fetch, max_content_tokens: pageTokens(), blocked_domains: blockedDomains() }]
           : []),
       ],
       messages,
@@ -266,7 +297,8 @@ async function researchTurns(
       messages.push({ role: "assistant", content: response.content });
       continue;
     }
-    return plainPunctuation(textOf(response.content).trim()) || null;
+    const text = plainPunctuation(textOf(response.content).trim());
+    return text ? { text, content: response.content } : null;
   }
   return null;
 }
@@ -388,12 +420,12 @@ export async function ensureDealLogo(dealId: string): Promise<void> {
 
 /** Science, regulatory precedent, licensing comps and contradictions. */
 function researchBrief(companyName: string, input: ContentBlock[], limits = passBudget("science", null)) {
-  return webResearch("research: science", `Company under review: ${companyName}.\n\n${RESEARCH_PROMPT}\n\n${scopeNote("science")}\n\n${SOURCE_GUIDANCE}`, input, limits);
+  return webResearch("research: science", `Company under review: ${companyName}.\n\n${RESEARCH_PROMPT}\n\n${scopeNote("science")}\n\n${RESEARCH_METHOD}\n\n${SOURCE_GUIDANCE}`, input, limits);
 }
 
 /** Dedicated diligence passes: founders and management, IP, market. */
 function diligenceResearch(step: string, prompt: string, companyName: string, input: ContentBlock[], pass: Pass, limits = passBudget(pass, null)) {
-  return webResearch(step, `Company under review: ${companyName}.\n\n${prompt}\n\n${scopeNote(pass)}\n\n${SOURCE_GUIDANCE}`, input, limits);
+  return webResearch(step, `Company under review: ${companyName}.\n\n${prompt}\n\n${scopeNote(pass)}\n\n${RESEARCH_METHOD}\n\n${SOURCE_GUIDANCE}`, input, limits);
 }
 
 /**
@@ -416,7 +448,7 @@ const cleanUrl = (u: string) => u.replace(/[.,;]+$/, "");
  * table. Entries whose sources do not appear in the research notes are dropped.
  */
 export async function competitorSweep(companyName: string, docs: ContentBlock[]): Promise<{ notes: string; sweep: CompetitorSweep } | null> {
-  const notes = await webResearch("research: competitors", `Company under review: ${companyName}.\n\n${COMPETITOR_SWEEP_PROMPT}\n\n${scopeNote("competitors")}\n\n${SOURCE_GUIDANCE}`, docs, passBudget("competitors", null));
+  const notes = await webResearch("research: competitors", `Company under review: ${companyName}.\n\n${COMPETITOR_SWEEP_PROMPT}\n\n${scopeNote("competitors")}\n\n${RESEARCH_METHOD}\n\n${SOURCE_GUIDANCE}`, docs, passBudget("competitors", null));
   if (!notes) return null;
   const { data } = await structuredCall({
     schema: CompetitorSweepSchema,
@@ -784,6 +816,8 @@ export type Checkpoint = {
   checked?: { memo: Memo; report: VerificationReport; docsKey: string; final: boolean };
   /** Follow-up research on the draft's open claims, for the same draft. */
   followUp?: { docsKey: string; notes: string | null; checks: FollowUpCheck[] };
+  /** The independent second assessment of a borderline call, for the same documents. */
+  secondOpinion?: { docsKey: string; record: SecondOpinionRecord | null };
   /** Text a step had streamed when the server stopped, keyed by step (see partial.ts). */
   partial?: Record<string, { text: string; at: string }>;
   /** How many server restarts this analysis has resumed from. */
@@ -1302,7 +1336,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       const tFu = Date.now();
       await logStep(analysisId, `Checking ${plural(open.length, "claim")} the draft relies on but could not confirm: ${open.map((c) => c.id).join(", ")}`, "start");
       try {
-        followNotes = await webResearch("research: follow-up", followUpPrompt(companyName, open), researchInput(dossier, blocks), followUpBudget(open.length));
+        followNotes = await webResearch("research: follow-up", followUpPrompt(companyName, open), researchInput(dossier, blocks), followUpBudget(open.length), { gapRound: false });
         if (followNotes) {
           const { data } = await structuredCall({
             schema: FollowUpSchema,
@@ -1313,6 +1347,16 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
             content: [{ type: "text", text: `${FOLLOW_UP_EXTRACT_PROMPT}\n\nClaim ids: ${open.map((c) => c.id).join(", ")}\n\n## Follow-up research notes\n${followNotes}` }],
           });
           followChecks = validateChecks(data, open, followNotes, companyDomain);
+          // A result only stands if its quote is on the page itself, not just in the notes.
+          if (pageChecksEnabled()) {
+            followChecks = await Promise.all(
+              followChecks.map(async (c) => {
+                if (c.verdict !== "CONFIRMED" && c.verdict !== "CONTRADICTED") return c;
+                const r = await quoteOnPage(c.url, c.quote);
+                return r === "not_found" ? { ...c, verdict: "NOT_FOUND" as const, finding: `${c.finding} (The quoted text was not found on ${c.url}.)` } : c;
+              }),
+            );
+          }
         }
       } catch (err) {
         if (isCreditError(err) || isCreditLimitError(err) || err instanceof RegionError) throw err;
@@ -1355,8 +1399,22 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       precedentNames: precedents.historical.map((h) => h.companyName),
     };
     const precedentsText = precedentsBlock(precedents);
-    const check = async (m: Memo, revisions: number) => {
-      const auto = automatedChecks(m, verifyCtx);
+    const check = async (m0: Memo, revisions: number) => {
+      // Web quotes are checked on the pages themselves before anything else.
+      const pages = pageChecksEnabled() ? await checkQuotesOnPages(m0).catch((err) => {
+        console.error("[analyst] page checks failed", err);
+        return null;
+      }) : null;
+      const m = pages?.memo ?? m0;
+      if (pages?.summary.checked) {
+        await logStep(
+          analysisId,
+          `Checked ${plural(pages.summary.checked, "web quote")} on the pages themselves: ${pages.summary.found} found, ${pages.summary.notFound} not on the page, ${pages.summary.unreachable} pages could not be read`,
+          pages.summary.notFound ? "warn" : "done",
+        );
+      }
+      const auto0 = automatedChecks(m, verifyCtx);
+      const auto = pages?.issues.length ? { ...auto0, issues: [...auto0.issues, ...pages.issues] } : auto0;
       const fact = await modelFactCheck({ memo: auto.sanitized, docs: blocks, research: webSources, precedentsText }).catch((err) => {
         if (isCreditError(err) || err instanceof RegionError) throw err;
         console.error("[analyst] fact-check failed", err);
@@ -1364,7 +1422,8 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       });
       // Contradictions found by the follow-up checks count as serious issues on the first check.
       const automated = revisions === 0 && followIssues.length ? { ...auto, issues: [...auto.issues, ...followIssues] } : auto;
-      return { memo: auto.sanitized, report: summarise(automated, fact, auto.sanitized, revisions) };
+      const report = summarise(automated, fact, auto.sanitized, revisions);
+      return { memo: auto.sanitized, report: pages ? { ...report, pages: pages.summary } : report };
     };
     // A fact-check (and correction) finished before an interruption, for the same draft, is reused.
     const savedChecked = draftSource?.checked?.docsKey === docsKey ? draftSource.checked : undefined;
@@ -1414,6 +1473,42 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
     }
     memo = { ...checked.memo, meme: checked.memo.meme ?? draft.memo.meme };
     const report = checked.report;
+
+    // ── Second opinion: on a close call, an independent assessment that has not seen the memo.
+    const savedSecond = draftSource?.secondOpinion?.docsKey === docsKey ? draftSource.secondOpinion : undefined;
+    let secondOpinion: SecondOpinionRecord | null = savedSecond?.record ?? null;
+    const closeCall = borderline(memo);
+    if (!savedSecond && closeCall) {
+      await setProgress(analysisId, "Getting an independent second assessment of a close call", "checking");
+      const tSo = Date.now();
+      await logStep(analysisId, `The call is close (${closeCall}); getting an independent second assessment that has not seen the memo`, "start");
+      try {
+        const base = memoCallArgs(underwriteArgs);
+        const last = base.content[base.content.length - 1] as { type: "text"; text: string };
+        const { data } = await structuredCall({
+          schema: SecondOpinionSchema,
+          step: "second opinion",
+          effort: env.analysisEffort,
+          maxTokens: 16000,
+          system: base.system,
+          content: [...base.content.slice(0, -1), { type: "text", text: `${last.text}\n\n${SECOND_OPINION_PROMPT}` }],
+        });
+        secondOpinion = compareOpinion(memo, data, closeCall);
+        await logStep(
+          analysisId,
+          secondOpinion.agrees
+            ? `The second assessment agrees: ${RECOMMENDATION_TEXT[data.recommendation]}, score ${data.overallScore} (${fmtElapsed(Date.now() - tSo)})`
+            : `The second assessment differs: it ${RECOMMENDATION_TEXT[data.recommendation]}, score ${data.overallScore}, against the memo's ${memo.overallScore}. Both views are shown for the partners (${fmtElapsed(Date.now() - tSo)})`,
+          secondOpinion.agrees ? "done" : "warn",
+        );
+      } catch (err) {
+        if (isCreditError(err) || isCreditLimitError(err) || err instanceof RegionError) throw err;
+        console.error("[analyst] second opinion failed", err);
+        await logStep(analysisId, `Couldn't get the second assessment; the memo stands on its own (${errorDetail(err).slice(0, 160)})`, "warn");
+      }
+      await saveCheckpoint(analysisId, { secondOpinion: { docsKey, record: secondOpinion } });
+      await saveTiming(analysisId, "Second assessment", Date.now() - tSo);
+    }
 
     // Gaps the app knows about for certain, added to the ones the memo identified.
     // A memo that names nobody on the team must say so as a gap, never as a finding.
@@ -1485,6 +1580,16 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
         area: "Materials", gap: `Charts and figures in ${name} were not seen.`, whyItIsAGap: "The file was read as text only because of its size or format.",
         howToClose: "Check its figures by hand, or upload the key pages as a PDF.", whoCanClose: "GENESYS_TEAM" as const, priority: "SUPPLEMENTARY" as const,
       })),
+      ...(secondOpinion && !secondOpinion.agrees
+        ? [{
+            area: "Decision",
+            gap: `Two independent assessments disagree: the memo ${RECOMMENDATION_TEXT[memo.recommendation]} (score ${memo.overallScore}); a second assessment ${RECOMMENDATION_TEXT[secondOpinion.recommendation]} (score ${secondOpinion.overallScore}).`,
+            whyItIsAGap: `The call is close (${secondOpinion.reason}). The second assessment turns on: ${secondOpinion.decisiveFactors.slice(0, 3).join(" ")}`,
+            howToClose: `Weigh both views before deciding. What would change the second assessment: ${secondOpinion.whatWouldChangeIt}`,
+            whoCanClose: "GENESYS_TEAM" as const,
+            priority: "CRITICAL" as const,
+          }]
+        : []),
       ...report.issues
         .filter((i) => i.severity === "HIGH" && i.correction !== "remove")
         .map((i) => ({
@@ -1511,6 +1616,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
           verification: report as unknown as Prisma.InputJsonValue,
           verificationStatus: report.status,
           sourceQuality: sq as unknown as Prisma.InputJsonValue,
+          secondOpinion: (secondOpinion ?? undefined) as unknown as Prisma.InputJsonValue,
           revisions: report.revisions,
           recommendation: memo.recommendation,
           overallScore: memo.overallScore,

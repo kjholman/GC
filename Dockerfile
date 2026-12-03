@@ -12,6 +12,9 @@ RUN npm run build
 
 FROM node:22-alpine AS run
 WORKDIR /app
+# LibreOffice (presentations and documents only) turns PowerPoint and Word uploads into PDF,
+# so GAIA sees every slide as it looks. Fonts keep the layout faithful.
+RUN apk add --no-cache libreoffice-impress libreoffice-writer font-noto ttf-liberation ttf-dejavu
 ENV NODE_ENV=production
 COPY --from=build /app ./
 EXPOSE 3000

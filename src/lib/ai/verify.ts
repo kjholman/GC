@@ -55,6 +55,8 @@ export type VerificationReport = {
   claimsChecked: number;
   evidenceCount: number;
   quotesVerified: number;
+  /** Web quotes checked on the pages themselves (absent on older reports). */
+  pages?: { checked: number; found: number; notFound: number; unreachable: number };
   decisionSupported: boolean;
   assessment: string;
   issues: Issue[];

@@ -35,7 +35,9 @@ const PASS_LABEL: Record<(typeof PASSES)[number], string> = { science: "science"
 const DAY = 86_400_000;
 
 // Starting points before the firm has its own history (US$ and tokens, including thinking).
-const DEFAULTS = { researchPassUsd: 0.45, sweepUsd: 0.9, followUpUsd: 0.35, readingOut: 6_000, memoOut: 24_000, checkOut: 8_000, correctionRate: 0.35 };
+// Starting figures until enough analyses have run; deep research reads more and runs a second round.
+const DEEP = process.env.RESEARCH_DEPTH !== "standard";
+const DEFAULTS = { researchPassUsd: DEEP ? 1.3 : 0.45, sweepUsd: DEEP ? 2.0 : 0.9, followUpUsd: DEEP ? 0.7 : 0.35, closeCallRate: 0.4, readingOut: 6_000, memoOut: 24_000, checkOut: 8_000, correctionRate: 0.35 };
 // Prompt text sent alongside the documents: instructions, firm context, research, precedents.
 const OVERHEAD = { reading: 4_000, memo: 45_000, check: 35_000, correction: 55_000 };
 const MIN_SAMPLES = 5;
@@ -49,8 +51,17 @@ export function documentTokens(docs: DocLike[]): number {
     const remaining = DOC_TOKEN_BUDGET - tokens;
     if (remaining < 2000) break;
     const text = (s: string) => Math.min(remaining, Math.ceil((s || " ").length / CHARS_PER_TOKEN));
-    if (d.extractedText != null) { tokens += text(d.extractedText); continue; }
     const family = familyOf(d.mimeType);
+    if (d.extractedText != null) {
+      // PowerPoint and Word are also shown as pages when they fit (see officepdf.ts).
+      if ((family === "pptx" || family === "docx") && (process.env.OFFICE_TO_PDF ?? "true") !== "false") {
+        const pages = family === "pptx" ? Math.max(1, (d.extractedText.match(/^--- Slide \d+ ---$/gm) ?? []).length) : Math.max(1, Math.ceil(d.extractedText.length / 3000));
+        const visual = pages * TOKENS_PER_PDF_PAGE;
+        if (visual + 2000 <= remaining) tokens += visual;
+      }
+      tokens += text(d.extractedText);
+      continue;
+    }
     if (family === "pdf") {
       // Pages unknown (older uploads): about one page per 100 KB, at least one.
       const pages = d.pageCount ?? Math.max(1, Math.round(d.sizeBytes / 100_000));
@@ -120,7 +131,7 @@ async function history() {
   };
 }
 
-type Checkpoint = { research?: Record<string, string>; sweep?: unknown; draft?: unknown; checked?: unknown; followUp?: unknown };
+type Checkpoint = { research?: Record<string, string>; sweep?: unknown; draft?: unknown; checked?: unknown; followUp?: unknown; secondOpinion?: unknown };
 
 /** Projected cost of running (or, for a paused run, finishing) this analysis. */
 export async function estimateAnalysisCost(analysisId: string): Promise<CostEstimate> {
@@ -174,6 +185,14 @@ export async function estimateAnalysisCost(analysisId: string): Promise<CostEsti
       label: "Correction and second check, if needed",
       usd: correction * h.correctionRate,
       note: `Needed for about ${Math.round(h.correctionRate * 100)}% of memos; up to US$${correction.toFixed(2)} when it is`,
+    });
+  }
+  if (!done.secondOpinion) {
+    const second = price("main", docs + OVERHEAD.memo, 3_000);
+    lines.push({
+      label: "Second assessment, if the call is close",
+      usd: second * DEFAULTS.closeCallRate,
+      note: `An independent second view for borderline deals (about ${Math.round(DEFAULTS.closeCallRate * 100)}%); up to US$${second.toFixed(2)} when it runs`,
     });
   }
   lines.push({ label: "Website and logo lookup, small fixes", usd: 0.05 });

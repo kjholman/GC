@@ -54,7 +54,7 @@ Once per subscription: accept the Azure Marketplace terms for Claude on the firs
 Private DNS zones (confirm against Microsoft's current private link DNS table): `gaia.private.postgres.database.azure.com`, `privatelink.vaultcore.azure.net`, `privatelink.cognitiveservices.azure.com`, `privatelink.services.ai.azure.com`, `privatelink.openai.azure.com`, and later `privatelink.blob.core.windows.net`, `privatelink.azurecr.io`.
 
 - Inbound: custom domain (for example `gaia.genesyscapital.com`) with an App Service managed certificate. Either App Service access restrictions (office and VPN addresses), or Front Door Premium with a web application firewall over Private Link and the app's public access off. The staging slot is restricted to IT and the developer.
-- Outbound: route-all through the VNet and the NAT gateway. Private: PostgreSQL, Key Vault, Foundry. Public: email (SMTP 587), the logo lookup (443, can be switched off), and image pulls from a Basic registry. Claude's web research runs inside Foundry, not from GAIA's network.
+- Outbound: route-all through the VNet and the NAT gateway. Private: PostgreSQL, Key Vault, Foundry. Public: email (SMTP 587), the logo lookup and the quote check against cited pages (443, both can be switched off), and image pulls from a Basic registry. Claude's web research runs inside Foundry, not from GAIA's network.
 - NSGs on `snet-pe` and `snet-psql` allow inbound only from `snet-app`.
 
 ## Identity and access
@@ -94,6 +94,9 @@ Secrets are Key Vault references, e.g. `@Microsoft.KeyVault(SecretUri=https://kv
 | `ANTHROPIC_MODEL`, `ANTHROPIC_FAST_MODEL` | deployment names `claude-opus-5-5`, `claude-sonnet-5-5` | settings |
 | `ANALYSIS_EFFORT`, `ENABLE_WEB_RESEARCH` | `medium`, `true` | settings |
 | `REGISTRY_LOOKUPS` | `true` (needs outbound HTTPS to clinicaltrials.gov, api.fda.gov, eutils.ncbi.nlm.nih.gov) | settings |
+| `PAGE_CHECKS` | `true` (needs outbound HTTPS to any public site: the pages memos quote) | settings |
+| `OFFICE_TO_PDF` | `true` (LibreOffice is in the image) | settings |
+| `RESEARCH_DEPTH` | `deep` | settings |
 | `WEB_RESEARCH_BLOCKED_DOMAINS` | unset (default list) | settings |
 | `VOYAGE_API_KEY` | unset unless embeddings are approved | Key Vault reference |
 | `ANTHROPIC_API_KEY` | not set (managed identity) | |

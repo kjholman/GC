@@ -43,7 +43,8 @@ export function claimsToCheck(memo: Memo, max = FOLLOW_UP_MAX_CLAIMS): OpenClaim
 }
 
 /** Search budget: about one search per claim plus two, capped. */
-export const followUpBudget = (n: number) => ({ search: Math.min(10, n + 2), fetch: Math.min(6, Math.ceil(n * 0.75)) });
+export const followUpBudget = (n: number) =>
+  process.env.RESEARCH_DEPTH === "standard" ? { search: Math.min(10, n + 2), fetch: Math.min(6, Math.ceil(n * 0.75)) } : { search: Math.min(18, 2 * n + 2), fetch: Math.min(10, n + 2) };
 
 export function followUpPrompt(companyName: string, claims: OpenClaim[]): string {
   return `Company under review: ${companyName}.
@@ -58,7 +59,7 @@ For each claim, write one short paragraph headed with its id, and end it with ex
 - NOT_FOUND: nothing reliable either way after a reasonable search.
 - NOT_PUBLIC: the claim is about private information (internal financials, unpublished data) that cannot be checked on the web. Do not search for these.
 
-The company's own website, press releases and articles that only repeat them are not independent: they cannot confirm a claim. Spend your searches on the claims most likely to be checkable.
+The company's own website, press releases and articles that only repeat them are not independent: they cannot confirm a claim. Spend your searches on the claims most likely to be checkable. Read the source itself with web_fetch before giving a verdict: a search snippet is not enough to confirm or contradict a claim.
 
 ${SOURCE_GUIDANCE}`;
 }

@@ -3,6 +3,7 @@ import { toFile } from "@anthropic-ai/sdk";
 import { extractText as pdfText, getDocumentProxy } from "unpdf";
 import { anthropic, type ContentBlock } from "./client";
 import { familyOf } from "./extract";
+import { officeToPdf } from "./officepdf";
 
 /**
  * Turns uploaded files of any size into model input.
@@ -89,8 +90,58 @@ export async function prepareFiles(files: InputFile[], opts: { expirySeconds?: n
     return meta.id;
   };
 
+  /** A PDF as page images plus text when it fits; otherwise as text. Returns true if it was read visually. */
+  const addPdf = async (f: InputFile, opts: { fallbackText?: boolean } = {}): Promise<boolean> => {
+    let pages = f.pageCount ?? null;
+    let text = f.plainText ?? null;
+    if (pages == null || text == null) {
+      try {
+        const info = await pdfInfo(f.data);
+        pages = info.pageCount;
+        text = info.text;
+      } catch {
+        pages = pages ?? 0;
+      }
+    }
+    const visualTokens = (pages || 1) * TOKENS_PER_PDF_PAGE;
+    const fitsVisually = pages <= MAX_VISUAL_PDF_PAGES && tokens + visualTokens <= DOC_TOKEN_BUDGET;
+    if (!fitsVisually) {
+      if (opts.fallbackText === false) return false;
+      if (text) {
+        textOnly.push(f.filename);
+        textBlock(f, text, pages > MAX_VISUAL_PDF_PAGES ? ` Read as text only (${pages} pages exceeds the visual limit); figures were not seen.` : " Read as text only to fit the analysis; figures were not seen.");
+      } else {
+        omitted.push(f.filename);
+      }
+      return false;
+    }
+    tokens += visualTokens;
+    if (inlineBytes + f.sizeBytes <= INLINE_BYTES) {
+      inlineBytes += f.sizeBytes;
+      blocks.push({ type: "document", source: { type: "base64", media_type: "application/pdf", data: Buffer.from(f.data).toString("base64") }, title: f.filename, context: f.context });
+    } else {
+      blocks.push({ type: "document", source: { type: "file", file_id: await upload({ ...f, filename: f.filename.replace(/\.(pptx|docx)$/i, ".pdf") }) }, title: f.filename, context: f.context });
+    }
+    return true;
+  };
+
   for (const f of files) {
     const family = familyOf(f.mimeType);
+
+    // PowerPoint and Word: shown as pages (pictures and layout included) when they can be
+    // converted and fit, followed by the extracted text, tables, chart data and speaker notes,
+    // which a picture of the page does not carry. Otherwise read as text, as before.
+    if (f.extractedText != null && (family === "pptx" || family === "docx")) {
+      const pdf = await officeToPdf(f.data, family);
+      const shown = pdf
+        ? await addPdf(
+            { ...f, data: pdf, sizeBytes: pdf.length, mimeType: "application/pdf", pageCount: null, plainText: null, context: `${f.context} Converted from ${family === "pptx" ? "PowerPoint" : "Word"} so every ${family === "pptx" ? "slide" : "page"} is seen as it looks, including pictures and diagrams.` },
+            { fallbackText: false },
+          )
+        : false;
+      textBlock(f, f.extractedText, shown ? ` Text, tables, chart data${family === "pptx" ? " and speaker notes" : ""} extracted from the same file; the pages themselves are attached above.` : "");
+      continue;
+    }
 
     if (f.extractedText != null) {
       textBlock(f, f.extractedText, "");
@@ -98,35 +149,7 @@ export async function prepareFiles(files: InputFile[], opts: { expirySeconds?: n
     }
 
     if (family === "pdf") {
-      let pages = f.pageCount ?? null;
-      let text = f.plainText ?? null;
-      if (pages == null || text == null) {
-        try {
-          const info = await pdfInfo(f.data);
-          pages = info.pageCount;
-          text = info.text;
-        } catch {
-          pages = pages ?? 0;
-        }
-      }
-      const visualTokens = (pages || 1) * TOKENS_PER_PDF_PAGE;
-      const fitsVisually = pages <= MAX_VISUAL_PDF_PAGES && tokens + visualTokens <= DOC_TOKEN_BUDGET;
-      if (!fitsVisually) {
-        if (text) {
-          textOnly.push(f.filename);
-          textBlock(f, text, pages > MAX_VISUAL_PDF_PAGES ? ` Read as text only (${pages} pages exceeds the visual limit); figures were not seen.` : " Read as text only to fit the analysis; figures were not seen.");
-        } else {
-          omitted.push(f.filename);
-        }
-        continue;
-      }
-      tokens += visualTokens;
-      if (inlineBytes + f.sizeBytes <= INLINE_BYTES) {
-        inlineBytes += f.sizeBytes;
-        blocks.push({ type: "document", source: { type: "base64", media_type: "application/pdf", data: Buffer.from(f.data).toString("base64") }, title: f.filename, context: f.context });
-      } else {
-        blocks.push({ type: "document", source: { type: "file", file_id: await upload(f) }, title: f.filename, context: f.context });
-      }
+      await addPdf(f);
       continue;
     }
 

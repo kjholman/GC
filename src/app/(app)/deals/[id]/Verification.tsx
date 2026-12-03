@@ -1,5 +1,6 @@
 import type { Memo } from "@/lib/ai/schema";
 import type { VerificationReport } from "@/lib/ai/verify";
+import type { SecondOpinionRecord } from "@/lib/ai/second";
 import { Card, SectionTitle, cx } from "@/components/ui";
 import { PagedTable } from "@/components/Pager";
 
@@ -46,7 +47,7 @@ export function VerificationBanner({ report, signedOff }: { report: Verification
           <span className="text-[14px] font-medium text-ink">{s.label}</span>
         </div>
         <span className="text-[12.5px] text-ink-soft tabular">
-          {report.evidenceCount} claims sourced · {report.quotesVerified} quotes matched to the documents · {report.claimsChecked} double-checked
+          {report.evidenceCount} claims sourced · {report.quotesVerified} quotes matched to the documents{report.pages?.checked ? ` · ${report.pages.found} of ${report.pages.checked} web quotes found on the page itself${report.pages.unreachable ? ` (${report.pages.unreachable} pages could not be read)` : ""}` : ""} · {report.claimsChecked} double-checked
           {report.revisions ? " · corrected once" : ""}
         </span>
         <span className={cx("ml-auto text-[12.5px] font-medium", signedOff ? "text-pos" : "text-warn")}>
@@ -149,5 +150,36 @@ export function EvidenceLedger({ memo, report }: { memo: Memo; report: Verificat
       />
       </div>
     </Card>
+  );
+}
+
+const CALL: Record<string, string> = { REJECT: "Decline", PENDING_INFO: "Request information", ADVANCE_TO_DILIGENCE: "Advance to diligence" };
+
+/** The independent second assessment run on close calls, beside the memo's own call. */
+export function SecondOpinionCard({ memo, second }: { memo: Memo; second: SecondOpinionRecord }) {
+  return (
+    <div className={cx("rounded-lg border px-6 py-4", second.agrees ? "border-line bg-paper" : "border-[#efd2ce] bg-neg-bg")}>
+      <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+        <span className="text-[14px] font-medium text-ink">
+          {second.agrees ? "Second assessment agrees" : "Second assessment differs: a partner should decide"}
+        </span>
+        <span className="text-[12.5px] text-ink-soft tabular">
+          Memo: {CALL[memo.recommendation]}, {memo.overallScore} · Second view: {CALL[second.recommendation] ?? second.recommendation}, {second.overallScore}
+          {" "}(Science {second.scienceScore}/10, Fit {second.fitScore}/10, {second.conviction.toLowerCase()} conviction)
+        </span>
+      </div>
+      <p className="mt-2 text-[13px] leading-relaxed text-ink-soft">
+        Run because this was a close call: {second.reason}. A separate assessment was made from the same materials and research without seeing the memo.
+      </p>
+      {second.decisiveFactors.length > 0 && (
+        <details className="mt-3">
+          <summary className="cursor-pointer text-[13px] font-medium text-navy-800">What the second view turned on</summary>
+          <ul className="mt-2 list-disc space-y-1 pl-5 text-[13px] text-ink-soft">
+            {second.decisiveFactors.map((f, i) => <li key={i}>{f}</li>)}
+          </ul>
+          {second.whatWouldChangeIt && <p className="mt-2 text-[13px] text-ink-soft">What would change it: {second.whatWouldChangeIt}</p>}
+        </details>
+      )}
+    </div>
   );
 }
