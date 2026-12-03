@@ -13,6 +13,55 @@ import { currentAnalysisId } from "./usage";
  */
 
 const SAVE_EVERY_MS = 5000;
+const STOP_POLL_MS = 3000;
+
+/** A partner pressed Stop while a request was running: the request was cut off and its text kept. */
+export class StopRequested extends Error {
+  constructor() {
+    super("Stopped by the team.");
+  }
+}
+
+/**
+ * While a request streams, checks every few seconds whether the analysis was stopped and,
+ * if so, calls `onStop` (which aborts the request), so a stopped analysis stops spending
+ * at once rather than when the request would have finished. Returns the function that ends
+ * the watch, and whether a stop was seen.
+ */
+export function watchStop(onStop: () => void): { end: () => void; stopped: () => boolean } {
+  const analysisId = currentAnalysisId();
+  let seen = false;
+  if (!analysisId) return { end: () => {}, stopped: () => false };
+  const timer = setInterval(() => {
+    db.analysis
+      .findUnique({ where: { id: analysisId }, select: { status: true } })
+      .then((a) => {
+        if (a?.status === "STOPPED" && !seen) {
+          seen = true;
+          onStop();
+        }
+      })
+      .catch(() => {});
+  }, STOP_POLL_MS);
+  timer.unref?.();
+  return { end: () => clearInterval(timer), stopped: () => seen };
+}
+
+/** A research step's finished notes, keyed by step, so they are not searched for again. */
+export async function savedNotes(step: string, key: string): Promise<string | null> {
+  const analysisId = currentAnalysisId();
+  if (!analysisId) return null;
+  const rows = await db.$queryRaw<{ text: string | null; key: string | null }[]>`SELECT "checkpoint"->'notes'->${step}::text->>'text' AS text, "checkpoint"->'notes'->${step}::text->>'key' AS key FROM "Analysis" WHERE "id" = ${analysisId}`.catch(() => []);
+  return rows[0]?.key === key ? rows[0]?.text ?? null : null;
+}
+
+export async function saveNotes(step: string, key: string, text: string) {
+  const analysisId = currentAnalysisId();
+  if (!analysisId) return;
+  await db.$executeRaw`UPDATE "Analysis" SET "checkpoint" = COALESCE("checkpoint", '{}'::jsonb) || jsonb_build_object('notes', COALESCE("checkpoint"->'notes', '{}'::jsonb) || jsonb_build_object(${step}::text, jsonb_build_object('key', ${key}::text, 'text', ${text}::text))) WHERE "id" = ${analysisId}`.catch(
+    (err) => console.error("[partial] could not save research notes", err),
+  );
+}
 /** Shorter than this, continuing saves too little to be worth the risk of a bad join. */
 const MIN_RESUME_CHARS = 400;
 
@@ -22,6 +71,7 @@ export function partialRecorder(step: string, initial = "") {
   let lastSave = 0;
   let saved = 0;
   let queue: Promise<unknown> = Promise.resolve();
+  let kept = false;
   const save = () => {
     if (!analysisId || text.length === saved) return;
     const snapshot = text;
@@ -40,9 +90,15 @@ export function partialRecorder(step: string, initial = "") {
         save();
       }
     },
-    /** Called when the request ends: nothing is left to resume. */
+    /** Saves what was written and keeps it: the request was stopped and the next run continues it. */
+    async keep() {
+      kept = true;
+      save();
+      await queue;
+    },
+    /** Called when the request ends: nothing is left to resume (unless it was kept). */
     async clear() {
-      if (!analysisId) return;
+      if (!analysisId || kept) return;
       await queue;
       await db.$executeRaw`UPDATE "Analysis" SET "checkpoint" = "checkpoint" #- ARRAY['partial', ${step}::text] WHERE "id" = ${analysisId} AND "checkpoint" ? 'partial'`.catch(
         (err) => console.error("[partial] could not clear progress", err),

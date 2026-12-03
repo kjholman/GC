@@ -1,4 +1,5 @@
 import "server-only";
+import { FACT_CHECK_EFFORT } from "./verify";
 import { db } from "../db";
 import { env } from "../env";
 import { costOf } from "./usage";
@@ -39,7 +40,8 @@ const DAY = 86_400_000;
 const DEEP = process.env.RESEARCH_DEPTH !== "standard";
 const DEFAULTS = { researchPassUsd: DEEP ? 1.3 : 0.45, sweepUsd: DEEP ? 2.0 : 0.9, followUpUsd: DEEP ? 0.7 : 0.35, closeCallRate: 0.4, readingOut: 6_000, memoOut: 24_000, checkOut: 8_000, correctionRate: 0.35 };
 // Prompt text sent alongside the documents: instructions, firm context, research, precedents.
-const OVERHEAD = { reading: 4_000, memo: 45_000, check: 35_000, correction: 55_000 };
+// "prefix" is the part shared by the memo and the later calls: instructions and firm context.
+const OVERHEAD = { reading: 4_000, memo: 55_000, check: 35_000, correction: 65_000, prefix: 25_000 };
 const MIN_SAMPLES = 5;
 
 type DocLike = { mimeType: string; sizeBytes: number; extractedText: string | null; plainText: string | null; pageCount: number | null };
@@ -75,6 +77,13 @@ export function documentTokens(docs: DocLike[]): number {
 
 const price = (tier: "main" | "fast", input: number, output: number) =>
   costOf(tier === "main" ? env.anthropicModel : env.anthropicFastModel, { input_tokens: input, output_tokens: output } as never);
+/** A main-model request whose first `cached` tokens are written to (write) or read from (read) the one-hour cache. */
+const priceCached = (mode: "write" | "read", cached: number, input: number, output: number) =>
+  costOf(env.anthropicModel, {
+    input_tokens: input,
+    output_tokens: output,
+    ...(mode === "read" ? { cache_read_input_tokens: cached } : { cache_creation_input_tokens: cached, cache_creation: { ephemeral_1h_input_tokens: cached, ephemeral_5m_input_tokens: 0 } }),
+  } as never);
 
 /** What the firm's recent analyses actually used, where there are enough of them. */
 async function history() {
@@ -170,17 +179,22 @@ export async function estimateAnalysisCost(analysisId: string): Promise<CostEsti
     else lines.push({ label: "Competitor sweep", usd: h.sweepUsd });
   }
 
-  // 3. Memo, fact-check, and (sometimes) a corrected memo with a second check.
+  // 3. Memo, fact-check, and (sometimes) a corrected memo with a second check. The memo stores
+  // the instructions, firm context and documents in the one-hour cache; the later calls read
+  // them from it (when the fact-check runs at the memo's effort, as by default).
+  const shared = env.analysisEffort === FACT_CHECK_EFFORT;
+  const prefix = docs + OVERHEAD.prefix;
+  const later = (input: number, output: number) => (shared ? priceCached("read", prefix, input, output) : price("main", prefix + input, output));
   if (done.draft) reused.push("draft memo");
-  else lines.push({ label: "Writing the memo", usd: price("main", docs + OVERHEAD.memo, h.memoOut) });
+  else lines.push({ label: "Writing the memo", usd: shared ? priceCached("write", prefix, OVERHEAD.memo - OVERHEAD.prefix, h.memoOut) : price("main", docs + OVERHEAD.memo, h.memoOut) });
   // The correction is sent the checked draft (about the size of a memo) along with the documents.
-  const correction = price("main", docs + OVERHEAD.correction + h.memoOut, h.memoOut) + price("main", docs + OVERHEAD.check, h.checkOut);
+  const correction = later(OVERHEAD.correction - OVERHEAD.prefix + h.memoOut, h.memoOut) + later(OVERHEAD.check, h.checkOut);
   if (!done.followUp && !done.checked && env.webResearchEnabled) {
     lines.push({ label: "Follow-up checks on the draft's open claims", usd: h.followUpUsd, note: "Up to 10 searches on the claims the draft relies on but could not confirm" });
   }
   if (done.checked) reused.push("fact-check");
   else {
-    lines.push({ label: "Fact-check", usd: price("main", docs + OVERHEAD.check, h.checkOut) });
+    lines.push({ label: "Fact-check", usd: later(OVERHEAD.check, h.checkOut) });
     lines.push({
       label: "Correction and second check, if needed",
       usd: correction * h.correctionRate,
@@ -188,7 +202,7 @@ export async function estimateAnalysisCost(analysisId: string): Promise<CostEsti
     });
   }
   if (!done.secondOpinion) {
-    const second = price("main", docs + OVERHEAD.memo, 3_000);
+    const second = later(OVERHEAD.memo - OVERHEAD.prefix, 3_000);
     lines.push({
       label: "Second assessment, if the call is close",
       usd: second * DEFAULTS.closeCallRate,

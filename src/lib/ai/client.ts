@@ -8,7 +8,7 @@ import { recordCreditOk } from "./credit";
 import { recordUsage } from "./usage";
 import { assertCredit } from "../credits/limits";
 import { INFERENCE_GEO, checkRegion } from "./region";
-import { noteResume, partialRecorder, resumeBlock, savedPartial } from "./partial";
+import { noteResume, partialRecorder, resumeBlock, savedPartial, watchStop, StopRequested } from "./partial";
 
 export type ContentBlock = Anthropic.Beta.BetaContentBlockParam;
 
@@ -118,7 +118,20 @@ async function streamStructured<S extends z.ZodType>(
     const scan = topLevelKeys(args.onSection);
     stream.on("text", (delta) => scan(delta));
   }
-  const response = await stream.finalMessage();
+  // Stop cuts the request off at once; what it had written is kept for the next run.
+  const watch = watchStop(() => stream.abort());
+  let response: Anthropic.Beta.BetaMessage;
+  try {
+    response = await stream.finalMessage();
+  } catch (err) {
+    if (watch.stopped()) {
+      await progress.keep();
+      throw new StopRequested();
+    }
+    throw err;
+  } finally {
+    watch.end();
+  }
   return finishStructured(args, response, json, prior);
 }
 

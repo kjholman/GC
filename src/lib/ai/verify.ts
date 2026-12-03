@@ -1,4 +1,5 @@
 import "server-only";
+import type Anthropic from "@anthropic-ai/sdk";
 import { extractText as pdfText, getDocumentProxy } from "unpdf";
 import type { Document } from "@prisma/client";
 import { db } from "../db";
@@ -21,7 +22,7 @@ import { findBannedPhrases } from "./style";
  */
 
 export const VERIFIER_PROMPT = `
-You are the independent fact-checker for Genesys Capital's investment committee. You did not write the memo below; another analyst did. Your job is to catch any statement that is not supported by the sources before it reaches the partners. A missed error could cost the firm money or mislead a founder, so be thorough and sceptical. Be fair as well: do not flag reasonable, clearly labelled analytical judgement.
+You are the independent fact-checker for Genesys Capital's investment committee. You are not writing a memo: the instructions above describe the analyst who writes them and Genesys's rules, and they are the standard you check against (decision rules, scoring rubric, the firm's mandate, screening bar and investment principles). You did not write the memo below; another analyst did. Your job is to catch any statement that is not supported by the sources before it reaches the partners. A missed error could cost the firm money or mislead a founder, so be thorough and sceptical. Be fair as well: do not flag reasonable, clearly labelled analytical judgement.
 
 **Sources available to you:**
 - the attached documents
@@ -38,6 +39,7 @@ The memo's evidence ledger and its prose must agree with these sources.
 3. **Market, IP and team sections.** Check that population figures, prices and market sizes match the sources and that the arithmetic is right. Check that every patent number and status is supported. Check that every person's background, prior ventures and verification status match the founder research.
 4. **Information requests.** Flag any request for information the materials already contain (ALREADY_PROVIDED).
 5. **The recommendation.** Check that it follows the decision rules given the verified evidence, and that the score is consistent with the scorecard.
+6. **Genesys's own rules.** Where firm settings, investment principles or the firm's documents are given above, check the memo applies them: a deal outside the mandate, below the screening bar or against a principle must say so, and the call must reflect it. Flag any breach as RULE_VIOLATION, naming the rule.
 6. **Overstated certainty.** Flag company claims or inferences presented as established fact.
 7. **The founder email.** It must not contain internal scores, mention AI, or contain claims absent from the memo.
 
@@ -285,12 +287,25 @@ export function automatedChecks(
 
 // ─── Independent model fact-check ───────────────────────────────────────────
 
-export async function modelFactCheck(args: { memo: Memo; docs: ContentBlock[]; research: string | null; precedentsText: string | null }): Promise<Verification> {
+/** The fact-check's effort. Shared with the memo when they match, so it reads the memo's cached documents. */
+export const FACT_CHECK_EFFORT = "medium" as const;
+
+export async function modelFactCheck(args: {
+  memo: Memo;
+  docs: ContentBlock[];
+  research: string | null;
+  precedentsText: string | null;
+  /** The memo's own instructions (analyst profile and firm context): the standard to check against, and a shared cache prefix. */
+  system?: Anthropic.Beta.BetaTextBlockParam[];
+}): Promise<Verification> {
   const { data } = await structuredCall({
     schema: VerificationSchema,
     step: "fact-check",
-    effort: "medium",
+    effort: FACT_CHECK_EFFORT,
     maxTokens: 32000,
+    // JSON mode like the memo: a strict output format would start the cache over.
+    mode: "json",
+    ...(args.system ? { system: args.system } : {}),
     content: [
       ...args.docs,
       {

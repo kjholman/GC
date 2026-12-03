@@ -2,6 +2,7 @@ import "server-only";
 import { z } from "zod";
 import { structuredCall } from "../ai/client";
 import { db } from "../db";
+import { env } from "../env";
 
 /**
  * Whether the model already knows what became of a past company.
@@ -48,9 +49,15 @@ export async function markRecognition(runId: string) {
     select: { historicalDealId: true, historicalDeal: { select: { companyName: true, decisionYear: true, sector: true } } },
     distinct: ["historicalDealId"],
   });
+  // What a model knows does not change between tests, so an earlier answer from the same model is reused.
+  const model = env.anthropicModel;
   for (const r of rows) {
     try {
-      const known = await recognises(r.historicalDeal.companyName, r.historicalDeal.decisionYear, r.historicalDeal.sector);
+      const earlier = await db.backtestResult.findFirst({
+        where: { historicalDealId: r.historicalDealId, recognised: { not: null }, runId: { not: runId }, run: { config: { path: ["model"], equals: model } } },
+        select: { recognised: true },
+      });
+      const known = earlier?.recognised ?? (await recognises(r.historicalDeal.companyName, r.historicalDeal.decisionYear, r.historicalDeal.sector));
       await db.backtestResult.updateMany({ where: { runId, historicalDealId: r.historicalDealId }, data: { recognised: known } });
     } catch (err) {
       console.warn(`[backtest] recognition check failed for ${r.historicalDeal.companyName}: ${err instanceof Error ? err.message.slice(0, 160) : String(err)}`);

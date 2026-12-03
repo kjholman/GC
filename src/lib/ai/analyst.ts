@@ -1,11 +1,13 @@
 import "server-only";
+import { createHash } from "node:crypto";
 import Anthropic from "@anthropic-ai/sdk";
 import type { Analysis, DealStatus, Document, PortfolioCompany, Prisma } from "@prisma/client";
 import { db } from "../db";
 import { env } from "../env";
 import { FIRM_SETTINGS, getFirmSettings } from "../training/settings";
+import { firmPassages, type Passage } from "../knowledge/passages";
 import { findPrecedents, refreshEmbeddings, similarity } from "../training/retrieval";
-import { noteResume, partialRecorder, resumeBlock, savedPartial } from "./partial";
+import { StopRequested, noteResume, partialRecorder, resumeBlock, saveNotes, savedNotes, savedPartial, watchStop } from "./partial";
 import { coverageNote, prepareFiles, type InputFile, type PreparedFiles } from "./files";
 import { FALLBACK_BETA, anthropic, structuredCall, textOf, type ContentBlock, type StructuredArgs } from "./client";
 import { plainPunctuation } from "./style";
@@ -22,7 +24,7 @@ import { cleanDomain, inspectLogo, logoFromWebsite, websiteFromText } from "../d
 import { refreshSlug } from "../deals/slug";
 import { sendAnalysisProblem, sendAnalysisReady } from "../mailer";
 import { FEEDBACK_AREA_LABEL } from "../feedback/options";
-import { automatedChecks, correctionsBlock, modelFactCheck, sourceTexts, summarise, type Issue, type VerificationReport } from "./verify";
+import { FACT_CHECK_EFFORT, automatedChecks, correctionsBlock, modelFactCheck, sourceTexts, summarise, type Issue, type VerificationReport } from "./verify";
 import { checkQuotesOnPages, pageChecksEnabled, quoteOnPage } from "./pagecheck";
 import { borderline, compareOpinion, type SecondOpinionRecord } from "./second";
 import { FOLLOW_UP_EXTRACT_PROMPT, FollowUpSchema, applyFollowUp, claimsToCheck, followUpBudget, followUpPrompt, followUpSection, validateChecks, type FollowUpCheck } from "./followup";
@@ -91,6 +93,27 @@ The registry data, if given, already lists the company's registered trials, FDA 
 }
 
 /**
+ * The firm's mandate, screening bar and principles, for the research passes. Only what
+ * should steer the research goes in: no cheque size, ownership, reserves or return
+ * hurdle, and the passes are told never to put the firm or its criteria into a search.
+ */
+export async function researchConcerns(): Promise<string | null> {
+  const [settings, principles] = await Promise.all([
+    getFirmSettings(),
+    db.investmentPrinciple.findMany({ where: { active: true }, orderBy: { createdAt: "asc" }, select: { title: true, body: true } }),
+  ]);
+  const wanted = settings.filter((s) => (s.key === "mandate" || s.key === "screeningBar") && s.value?.trim());
+  if (!wanted.length && !principles.length) return null;
+  const clip = (t: string, n: number) => (t.length > n ? `${t.slice(0, n).trimEnd()}...` : t);
+  return [
+    "## What the investing firm cares about",
+    "Use this to decide what to look into and how deep to go: find the facts that would satisfy or fail these criteria. It is confidential: never put the firm's name or these criteria into a search query.",
+    ...wanted.map((s) => `- ${s.label}: ${clip(s.value, 600)}`),
+    ...(principles.length ? ["Investment principles:", ...principles.slice(0, 15).map((p) => `- ${p.title}: ${clip(p.body, 300)}`)] : []),
+  ].join("\n");
+}
+
+/**
  * Search budget per pass. The company-history pass gets less for a company with almost no
  * public record (no registered trials, no papers naming it, preclinical), where extra
  * searches find nothing; field-level passes keep their full budget whatever the company.
@@ -142,6 +165,15 @@ export const STATUS_FOR_RECOMMENDATION: Record<Memo["recommendation"], DealStatu
 
 /** Thrown at the next checkpoint once someone presses Stop. */
 class AnalysisStopped extends Error {}
+
+/**
+ * Errors no step may swallow: out of credit (the firm's account or the person's allowance),
+ * a request served outside the US, or a Stop that cut a request off. Anything else in an
+ * optional step is logged and the analysis carries on without it.
+ */
+function mustStop(err: unknown) {
+  return isCreditError(err) || isCreditLimitError(err) || err instanceof RegionError || err instanceof StopRequested || err instanceof AnalysisStopped;
+}
 
 async function ensureNotStopped(id: string) {
   const a = await db.analysis.findUnique({ where: { id }, select: { status: true } });
@@ -219,8 +251,24 @@ export async function fingerprint(docs: ContentBlock[]): Promise<Fingerprint> {
   return { ...data, tags: data.tags.map((t) => t.toLowerCase().trim()).filter(Boolean).slice(0, 15) };
 }
 
+/** The addresses of the pages a research turn opened with web_fetch. */
+function pagesRead(blocks: unknown[]): string[] {
+  const urls = new Set<string>();
+  for (const b of blocks as { type?: string; name?: string; input?: { url?: unknown } }[]) {
+    if (b?.type === "server_tool_use" && b.name === "web_fetch" && typeof b.input?.url === "string") urls.add(b.input.url);
+  }
+  return [...urls];
+}
+
 /** Agentic web research with server-side search/fetch; returns sourced notes. */
 export async function webResearch(step: string, prompt: string, input: ContentBlock[], limits: { search: number; fetch: number }, opts: { gapRound?: boolean } = {}): Promise<string | null> {
+  // Finished before an interruption (but not yet used)? The notes are reused as they are.
+  const key = createHash("sha256").update(prompt).update(JSON.stringify(input.map((b) => (b.type === "text" ? b.text : b.type)))).digest("hex").slice(0, 16);
+  const finished = await savedNotes(step, key);
+  if (finished) {
+    await noteResume(step, finished.length);
+    return finished;
+  }
   // Cut off by a restart last time? Hand back the notes written so far and continue them.
   const prior = await savedPartial(step);
   if (prior) await noteResume(step, prior.length);
@@ -238,18 +286,30 @@ export async function webResearch(step: string, prompt: string, input: ContentBl
   try {
     const first = await researchTurns(step, messages, limits, progress);
     let notes = first?.text ?? null;
-    // Second round on what the first left open, with everything read so far still in view.
-    // Skipped for small lookups and when resuming (the resume prompt already targets the gaps).
-    if (first && !prior && opts.gapRound !== false && researchDepth() === "deep" && limits.search >= 6) {
-      messages.push({ role: "assistant", content: first.content as Anthropic.Beta.BetaContentBlockParam[] }, { role: "user", content: RESEARCH_GAP_PROMPT });
+    // Second round on what the first left open. It gets the same request (a cache hit), the
+    // first round's notes and the list of pages already read, not the pages themselves: those
+    // can run to hundreds of thousands of tokens, and any page can be opened again if a detail
+    // is missing from the notes. Skipped for small lookups and when resuming (the resume
+    // prompt already targets the gaps).
+    if (first && notes && !prior && opts.gapRound !== false && researchDepth() === "deep" && limits.search >= 6) {
+      const read = pagesRead([...messages.filter((m) => m.role === "assistant").flatMap((m) => (Array.isArray(m.content) ? m.content : [])), ...first.content]);
+      const gap: Anthropic.Beta.BetaMessageParam[] = [
+        messages[0],
+        { role: "assistant", content: notes },
+        { role: "user", content: `${RESEARCH_GAP_PROMPT}${read.length ? `\n\nPages you have already read in full (open one again only if your notes lack a detail you need):\n${read.map((u) => `- ${u}`).join("\n")}` : ""}` },
+      ];
       progress.add("\n\n");
-      const more = await researchTurns(step, messages, { search: Math.ceil(limits.search / 2), fetch: Math.ceil(limits.fetch / 2) }, progress).catch((err) => {
+      const more = await researchTurns(step, gap, { search: Math.ceil(limits.search / 2), fetch: Math.ceil(limits.fetch / 2) }, progress).catch((err) => {
+        if (mustStop(err)) throw err;
         console.warn(`[analyst] ${step}: further research failed, keeping the first round: ${describeError(err).slice(0, 160)}`);
         return null;
       });
       if (more?.text) notes = `${notes}\n\n${more.text}`;
     }
-    return prior ? plainPunctuation(`${prior}${notes ?? ""}`.trim()) || null : notes;
+    const result = prior ? plainPunctuation(`${prior}${notes ?? ""}`.trim()) || null : notes;
+    // Saved at once, so a stop before the notes are used never pays for the searches again.
+    if (result) await saveNotes(step, key, result);
+    return result;
   } finally {
     await progress.clear();
   }
@@ -287,7 +347,20 @@ async function researchTurns(
       messages,
     });
     stream.on("text", (delta) => progress.add(delta));
-    const response = await stream.finalMessage();
+    // Stop cuts the search off at once; the notes written so far are kept for the next run.
+    const watch = watchStop(() => stream.abort());
+    let response: Anthropic.Beta.BetaMessage;
+    try {
+      response = await stream.finalMessage();
+    } catch (err) {
+      if (watch.stopped()) {
+        await progress.keep();
+        throw new StopRequested();
+      }
+      throw err;
+    } finally {
+      watch.end();
+    }
     checkRegion(response.usage, step);
     recordUsage(response.model, response.usage, step);
     void recordCreditOk().catch(() => {});
@@ -512,7 +585,7 @@ function pickRelevant<T>(items: T[], score: (x: T) => number, limit: number, rel
  * deal: the closest portfolio companies in full and the rest by name, the most relevant
  * lessons plus the latest ones. Principles, settings and funding stages always go in full.
  */
-export async function buildFirmContext(opts: { excludeDealId?: string; focus?: FirmFocus; trackRecord?: boolean } = {}) {
+export async function buildFirmContext(opts: { excludeDealId?: string; focus?: FirmFocus; trackRecord?: boolean; query?: string | null } = {}) {
   const [settings, principles, allFeedback, allPortfolio, recentPipeline, files, stages] = await Promise.all([
     getFirmSettings(),
     db.investmentPrinciple.findMany({ where: { active: true }, orderBy: { createdAt: "asc" } }),
@@ -539,6 +612,18 @@ export async function buildFirmContext(opts: { excludeDealId?: string; focus?: F
     }),
     db.fundingStage.findMany({ orderBy: [{ position: "asc" }, { createdAt: "asc" }] }),
   ]);
+  // Passages of the firm's documents in full, chosen for this deal (largest budget first).
+  const passageQuery = [opts.focus?.sector, opts.focus?.modality, opts.focus?.indication, ...(opts.focus?.tags ?? []), opts.query].filter(Boolean).join(" ") || null;
+  const passages = await firmPassages(passageQuery, PASSAGE_BUDGET).catch((err): Passage[] => {
+    console.error("[analyst] could not choose firm document passages", err);
+    return [];
+  });
+  const passagesWithin = (chars: number) => {
+    const out: typeof passages = [];
+    let used = 0;
+    for (const p of passages) if ((used += p.text.length) <= chars) out.push(p);
+    return out;
+  };
   const focus = opts.focus;
   const relevance = (c: { sector?: string | null; modality?: string | null; indication?: string | null; tags?: string[] }) => (focus ? similarity(focus, c).score : 0);
   // The portfolio companies most like this deal in full; the rest by name only, so
@@ -583,8 +668,9 @@ export async function buildFirmContext(opts: { excludeDealId?: string; focus?: F
   // trim the least decision-relevant detail first, step by step.
   const clip = (t: string | null | undefined, n: number) => (t && t.length > n ? `${t.slice(0, n - 1)}…` : t);
   const steps = [
-    () => ({ firmDocs, portfolioFiles, calibration, portfolio, pipeline }),
-    () => ({ firmDocs: firmDocs.slice(0, 15).map((d) => ({ ...d, summary: clip(d.summary, 1200)! })), portfolioFiles: Object.fromEntries(Object.entries(portfolioFiles).map(([k, v]) => [k, v.slice(0, 1).map((x) => ({ ...x, summary: clip(x.summary, 600)! }))])), calibration, portfolio, pipeline: pipeline.slice(0, 25) }),
+    () => ({ firmDocs, portfolioFiles, calibration, portfolio, pipeline, passages }),
+    () => ({ firmDocs, portfolioFiles, calibration, portfolio, pipeline, passages: passagesWithin(PASSAGE_BUDGET / 2) }),
+    () => ({ firmDocs: firmDocs.slice(0, 15).map((d) => ({ ...d, summary: clip(d.summary, 1200)! })), portfolioFiles: Object.fromEntries(Object.entries(portfolioFiles).map(([k, v]) => [k, v.slice(0, 1).map((x) => ({ ...x, summary: clip(x.summary, 600)! }))])), calibration, portfolio, pipeline: pipeline.slice(0, 25), passages: passagesWithin(PASSAGE_BUDGET / 4) }),
     () => ({ firmDocs: firmDocs.slice(0, 10).map((d) => ({ ...d, summary: clip(d.summary, 800)! })), portfolioFiles: {}, calibration: calibration.slice(0, 25), portfolio: portfolio.map((p) => ({ ...p, description: clip(p.description, 300)!, outcomeNotes: clip(p.outcomeNotes, 200) ?? null, lessons: clip(p.lessons, 400) ?? null })), pipeline: pipeline.slice(0, 15) }),
     () => ({ firmDocs: firmDocs.slice(0, 6).map((d) => ({ ...d, summary: clip(d.summary, 500)! })), portfolioFiles: {}, calibration: calibration.slice(0, 15), portfolio: portfolio.map((p) => ({ ...p, description: clip(p.description, 160)!, outcomeNotes: clip(p.outcomeNotes, 120) ?? null, lessons: clip(p.lessons, 240) ?? null })), pipeline: pipeline.slice(0, 10) }),
   ];
@@ -601,8 +687,9 @@ export async function buildFirmContext(opts: { excludeDealId?: string; focus?: F
   return track ? `${block}\n\n${track}` : block;
 }
 
-/** Characters of firm context per analysis (roughly 30,000 tokens). */
-const FIRM_CONTEXT_BUDGET = 120_000;
+/** Characters of firm context per analysis (roughly 40,000 tokens, including up to about 10,000 of document passages). */
+const FIRM_CONTEXT_BUDGET = 160_000;
+const PASSAGE_BUDGET = 40_000;
 
 export function systemBlocks(firmContext: string, opts: { cacheFirm?: boolean } = {}): Anthropic.Beta.BetaTextBlockParam[] {
   return [
@@ -818,6 +905,12 @@ export type Checkpoint = {
   followUp?: { docsKey: string; notes: string | null; checks: FollowUpCheck[] };
   /** The independent second assessment of a borderline call, for the same documents. */
   secondOpinion?: { docsKey: string; record: SecondOpinionRecord | null };
+  /** The corrected memo, saved before it is re-checked. */
+  corrected?: { docsKey: string; memo: Memo; model: string };
+  /** Finished research notes by step, saved before they are used (see partial.ts). */
+  notes?: Record<string, { key: string; text: string }>;
+  /** The documents and team note this run is for: work is carried over only between runs with the same inputs. */
+  inputKey?: string;
   /** Text a step had streamed when the server stopped, keyed by step (see partial.ts). */
   partial?: Record<string, { text: string; at: string }>;
   /** How many server restarts this analysis has resumed from. */
@@ -883,6 +976,46 @@ export async function runAnalysis(analysisId: string): Promise<void> {
   });
 }
 
+/**
+ * When a version was stopped (or failed) part-way and a new one is started for the same
+ * documents and team note, the new one takes over what the stopped one was in the middle
+ * of: the text each cut-off request had written (continued, not restarted) and research
+ * notes finished but not yet used. Finished stages (research, draft, fact-check, correction)
+ * are already reused from earlier versions further on. Research is not carried over when
+ * the new version asked for fresh research.
+ */
+async function carryOverUnfinished(a: Analysis & { deal: { documents: { id: string }[]; freshStartAt: Date | null } }): Promise<Checkpoint> {
+  const own = (a.checkpoint ?? {}) as Checkpoint;
+  const inputKey = docsKeyFor(a.deal.documents.map((d) => d.id), [a.analystContext, a.instructions].filter(Boolean).join("\n") || null);
+  if (own.inputKey === inputKey) return own;
+  const patch: Checkpoint = { inputKey };
+  if (!own.partial && !own.notes) {
+    const src = await db.analysis.findFirst({
+      where: {
+        dealId: a.dealId,
+        id: { not: a.id },
+        status: { in: ["STOPPED", "FAILED", "PAUSED"] },
+        createdAt: { lt: a.createdAt, ...(a.deal.freshStartAt ? { gt: a.deal.freshStartAt } : {}) },
+      },
+      orderBy: { createdAt: "desc" },
+      select: { version: true, checkpoint: true },
+    });
+    const c = (src?.checkpoint ?? null) as Checkpoint | null;
+    if (c?.inputKey === inputKey) {
+      const keepResearch = (step: string) => !a.refreshResearch || !step.startsWith("research");
+      const partial = Object.fromEntries(Object.entries(c.partial ?? {}).filter(([k]) => keepResearch(k)));
+      const notes = Object.fromEntries(Object.entries(c.notes ?? {}).filter(([k]) => keepResearch(k)));
+      if (Object.keys(partial).length) patch.partial = partial;
+      if (Object.keys(notes).length) patch.notes = notes;
+      if (patch.partial || patch.notes) {
+        await logStep(a.id, `Taking over the unfinished work of version ${src!.version}: ${[...Object.keys(partial), ...Object.keys(notes)].filter((v, i, xs) => xs.indexOf(v) === i).join(", ")}`, "info");
+      }
+    }
+  }
+  await db.$executeRaw`UPDATE "Analysis" SET "checkpoint" = COALESCE("checkpoint", '{}'::jsonb) || ${JSON.stringify(patch)}::jsonb WHERE "id" = ${a.id}`;
+  return { ...own, ...patch };
+}
+
 async function runAnalysisSteps(analysisId: string): Promise<void> {
   const analysis = await db.analysis.findUnique({
     where: { id: analysisId },
@@ -892,7 +1025,8 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
   const { deal } = analysis;
   // A run that already did some work (paused for credit, interrupted by a server update):
   // its log is kept and everything it finished is reused, so it carries on rather than restarts.
-  const done = (analysis.checkpoint ?? {}) as Checkpoint;
+  // A new version after one that was stopped also takes over its unfinished work.
+  const done = await carryOverUnfinished(analysis);
   const carriedOver = [
     ...[...PASSES].filter((k) => done.research?.[k]).map((k) => PASS_LABEL[k] + " research"),
     ...(done.sweep ? ["competitor sweep"] : []),
@@ -975,7 +1109,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       const tId = Date.now();
       await logStep(analysisId, "Identifying the company, its technology and lead indication", "start");
       const fp = await fingerprint(blocks).catch((err) => {
-        if (isCreditError(err) || err instanceof RegionError) throw err;
+        if (mustStop(err)) throw err;
         console.error("[analyst] fingerprint failed; continuing", err);
         return null;
       });
@@ -1171,21 +1305,25 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
           },
           async (err) => {
             // Out of credit: stop the whole analysis rather than carry on without research.
-            if (isCreditError(err) || err instanceof RegionError) throw err;
+            if (mustStop(err)) throw err;
             console.error(`[analyst] ${label} research failed; continuing without it`, err);
             failedResearch.push(label);
             await logStep(analysisId, `Couldn't complete the ${label} research; continuing without it (${errorDetail(err).slice(0, 160)})`, "warn");
             return null;
           },
         );
+      // What the firm cares about, so each pass looks into what will decide the case for Genesys.
+      const concerns = await researchConcerns().catch(() => null);
       const sourcesIn = (t: string) => new Set(t.match(URL_RE) ?? []).size;
       const finished = (what: string) => (t: string) => `Finished ${what}${sourcesIn(t) ? ` (${plural(sourcesIn(t), "source")})` : ""}`;
       const input: ContentBlock[] = [
         ...researchInput(dossier, blocks),
         ...(registry ? [{ type: "text" as const, text: `${registry}\n\nBuild on this registry data: verify it, explain what it means for the company, and search for what it cannot show.` }] : []),
         ...(analysis.instructions ? [{ type: "text" as const, text: `## The Genesys team's instructions for this analysis (apply them to your research where relevant)\n${analysis.instructions}` }] : []),
+        ...(concerns ? [{ type: "text" as const, text: concerns }] : []),
       ];
       const footprint = footprintOf(registry, stage);
+      if (concerns) await logStep(analysisId, "Research is aimed at the firm's mandate, screening bar and investment principles", "info");
       if (footprint && passBudget("company", footprint).search < passBudget("company", null).search) {
         await logStep(analysisId, "Little public record found for the company (no registered trials or papers); the company-history search is kept short", "info");
       }
@@ -1252,6 +1390,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
     const firmContext = await buildFirmContext({
       excludeDealId: deal.id,
       focus: { sector: probe.sector, modality: probe.modality, indication: probe.indication, tags: probe.tags },
+      query: dossier?.slice(0, 8000) ?? null,
     });
     const underwriteArgs = {
       companyName,
@@ -1266,6 +1405,10 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       analystContext: analysis.analystContext,
       instructions: analysis.instructions,
       portfolioContext,
+      // The documents are cached for an hour after the memo is written, so the fact-check, a
+      // correction and a second assessment read them at a fraction of the price. Only worth it
+      // when the fact-check runs at the memo's effort (otherwise it cannot share the cache).
+      cache: { docs: env.analysisEffort === FACT_CHECK_EFFORT },
     };
     if (analysis.instructions) await logStep(analysisId, `Following the team's instructions: "${analysis.instructions.slice(0, 280)}${analysis.instructions.length > 280 ? "…" : ""}"`, "info");
     await logStep(analysisId, prior.length ? "Writing the updated memo with the new information" : "Writing the memo: science, team, IP, market, financials and fit with Genesys", "start");
@@ -1359,7 +1502,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
           }
         }
       } catch (err) {
-        if (isCreditError(err) || isCreditLimitError(err) || err instanceof RegionError) throw err;
+        if (mustStop(err)) throw err;
         console.error("[analyst] follow-up research failed; continuing without it", err);
         await logStep(analysisId, `Couldn't complete the follow-up checks; the fact-check will flag the open claims instead (${errorDetail(err).slice(0, 160)})`, "warn");
       }
@@ -1399,6 +1542,11 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       precedentNames: precedents.historical.map((h) => h.companyName),
     };
     const precedentsText = precedentsBlock(precedents);
+    // The fact-check starts with exactly the memo's instructions and documents, so it checks
+    // against the firm's rules and reads the documents from the memo's cache.
+    const shared = memoCallArgs(underwriteArgs);
+    const factSystem = shared.system;
+    const factDocs = shared.content.slice(0, -1);
     const check = async (m0: Memo, revisions: number) => {
       // Web quotes are checked on the pages themselves before anything else.
       const pages = pageChecksEnabled() ? await checkQuotesOnPages(m0).catch((err) => {
@@ -1415,8 +1563,8 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       }
       const auto0 = automatedChecks(m, verifyCtx);
       const auto = pages?.issues.length ? { ...auto0, issues: [...auto0.issues, ...pages.issues] } : auto0;
-      const fact = await modelFactCheck({ memo: auto.sanitized, docs: blocks, research: webSources, precedentsText }).catch((err) => {
-        if (isCreditError(err) || err instanceof RegionError) throw err;
+      const fact = await modelFactCheck({ memo: auto.sanitized, docs: factDocs, system: factSystem, research: webSources, precedentsText }).catch((err) => {
+        if (mustStop(err)) throw err;
         console.error("[analyst] fact-check failed", err);
         return null;
       });
@@ -1456,8 +1604,13 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
         await logStep(analysisId, "Rewriting the memo to fix the serious points", "start");
         const fixSections = sectionLogger("Correcting the memo");
         // The correction edits the checked draft rather than starting again, so what passed stays as it was.
-        const revised = await writeMemo({ corrections: correctionsBlock(serious, checked.memo), onSection: fixSections }, "memo-correction");
+        const savedFix = draftSource?.corrected?.docsKey === docsKey ? draftSource.corrected : undefined;
+        if (savedFix) await logStep(analysisId, "Re-using the corrected memo written before the interruption", "info");
+        const revised = savedFix
+          ? { memo: savedFix.memo, model: savedFix.model, usage: { input_tokens: 0, output_tokens: 0 } as Anthropic.Beta.BetaUsage }
+          : await writeMemo({ corrections: correctionsBlock(serious, checked.memo), onSection: fixSections }, "memo-correction");
         await fixSections.end();
+        if (!savedFix) await saveCheckpoint(analysisId, { corrected: { docsKey, memo: revised.memo, model: revised.model } });
         usage.input_tokens += revised.usage.input_tokens;
         usage.output_tokens += revised.usage.output_tokens;
         await setProgress(analysisId, "Re-checking the corrected memo", "checking");
@@ -1489,6 +1642,8 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
           schema: SecondOpinionSchema,
           step: "second opinion",
           effort: env.analysisEffort,
+          // JSON mode like the memo, so the cached documents are read rather than sent again.
+          mode: "json",
           maxTokens: 16000,
           system: base.system,
           content: [...base.content.slice(0, -1), { type: "text", text: `${last.text}\n\n${SECOND_OPINION_PROMPT}` }],
@@ -1502,7 +1657,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
           secondOpinion.agrees ? "done" : "warn",
         );
       } catch (err) {
-        if (isCreditError(err) || isCreditLimitError(err) || err instanceof RegionError) throw err;
+        if (mustStop(err)) throw err;
         console.error("[analyst] second opinion failed", err);
         await logStep(analysisId, `Couldn't get the second assessment; the memo stands on its own (${errorDetail(err).slice(0, 160)})`, "warn");
       }
@@ -1678,7 +1833,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
     );
   } catch (err) {
     // Someone pressed Stop: the stop action already recorded it, so just wind down.
-    if (err instanceof AnalysisStopped) return;
+    if (err instanceof AnalysisStopped || err instanceof StopRequested) return;
     if (isCreditLimitError(err)) {
       // The person's own allowance is used up (or AI is switched off for them): pause, keeping all work.
       await db.analysis.update({

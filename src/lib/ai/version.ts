@@ -23,7 +23,7 @@ import { RETRIEVAL_VERSION } from "../training/retrieval";
  * - configKey: the prompt version plus the models, effort, web research and
  *   retrieval settings. An accuracy test validates one configKey.
  */
-export const PROMPT_TEMPLATE_REVISION = 9; // 9: second opinion, page checks, Office files as pages
+export const PROMPT_TEMPLATE_REVISION = 10; // 10: firm document passages, fact-check against firm rules, research aimed at firm criteria
 
 const hash = (s: string, n = 10) => createHash("sha256").update(s).digest("hex").slice(0, n);
 

@@ -125,7 +125,7 @@ const COMMON = new Set([
 type Vec = { w: Map<string, number>; norm: number };
 
 /** TF-IDF vectors for a probe and its candidates, IDF taken over the candidates. */
-function tfidf(probe: string, docs: string[]): { probe: Vec; docs: Vec[] } {
+export function tfidf(probe: string, docs: string[]): { probe: Vec; docs: Vec[] } {
   const counts = docs.map(termCounts);
   const df = new Map<string, number>();
   for (const c of counts) for (const t of c.keys()) df.set(t, (df.get(t) ?? 0) + 1);
@@ -143,7 +143,7 @@ function tfidf(probe: string, docs: string[]): { probe: Vec; docs: Vec[] } {
   return { probe: vec(termCounts(probe)), docs: counts.map(vec) };
 }
 
-function vecCosine(a: Vec, b: Vec): { sim: number; shared: string[] } {
+export function vecCosine(a: Vec, b: Vec): { sim: number; shared: string[] } {
   if (!a.norm || !b.norm) return { sim: 0, shared: [] };
   let dot = 0;
   const contrib: [string, number][] = [];
