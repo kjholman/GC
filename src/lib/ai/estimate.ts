@@ -35,7 +35,7 @@ const PASS_LABEL: Record<(typeof PASSES)[number], string> = { science: "science"
 const DAY = 86_400_000;
 
 // Starting points before the firm has its own history (US$ and tokens, including thinking).
-const DEFAULTS = { researchPassUsd: 0.45, sweepUsd: 0.9, readingOut: 6_000, memoOut: 24_000, checkOut: 8_000, correctionRate: 0.35 };
+const DEFAULTS = { researchPassUsd: 0.45, sweepUsd: 0.9, followUpUsd: 0.35, readingOut: 6_000, memoOut: 24_000, checkOut: 8_000, correctionRate: 0.35 };
 // Prompt text sent alongside the documents: instructions, firm context, research, precedents.
 const OVERHEAD = { reading: 4_000, memo: 45_000, check: 35_000, correction: 55_000 };
 const MIN_SAMPLES = 5;
@@ -68,7 +68,7 @@ const price = (tier: "main" | "fast", input: number, output: number) =>
 /** What the firm's recent analyses actually used, where there are enough of them. */
 async function history() {
   const since = new Date(Date.now() - 120 * DAY);
-  const [out, research, sweep, correction, ratios] = await Promise.all([
+  const [out, research, sweep, correction, ratios, followUp] = await Promise.all([
     db.$queryRaw<{ step: string; n: number; avg: number }[]>`
       SELECT "step", COUNT(*)::int AS n, AVG("outputTokens")::float AS avg
       FROM "AiUsage" WHERE "createdAt" >= ${since} AND "step" IN ('reading the materials', 'memo', 'fact-check')
@@ -76,7 +76,7 @@ async function history() {
     db.$queryRaw<{ n: number; avg: number }[]>`
       SELECT COUNT(*)::int AS n, AVG(t.usd)::float AS avg FROM (
         SELECT SUM("usd") AS usd FROM "AiUsage"
-        WHERE "createdAt" >= ${since} AND "step" LIKE 'research: %' AND "step" <> 'research: competitors' AND "analysisId" IS NOT NULL
+        WHERE "createdAt" >= ${since} AND "step" LIKE 'research: %' AND "step" NOT IN ('research: competitors', 'research: follow-up') AND "analysisId" IS NOT NULL
         GROUP BY "analysisId", "step") t`,
     db.$queryRaw<{ n: number; avg: number }[]>`
       SELECT COUNT(*)::int AS n, AVG(t.usd)::float AS avg FROM (
@@ -93,6 +93,12 @@ async function history() {
       orderBy: { completedAt: "desc" },
       take: 30,
     }),
+    // Follow-up checks, averaged over the analyses that ran them.
+    db.$queryRaw<{ n: number; avg: number }[]>`
+      SELECT COUNT(*)::int AS n, AVG(t.usd)::float AS avg FROM (
+        SELECT SUM("usd") AS usd FROM "AiUsage"
+        WHERE "createdAt" >= ${since} AND "step" IN ('research: follow-up', 'follow-up extraction') AND "analysisId" IS NOT NULL
+        GROUP BY "analysisId") t`,
   ]);
   const outFor = (step: string, fallback: number) => {
     const r = out.find((o) => o.step === step);
@@ -107,13 +113,14 @@ async function history() {
     checkOut: outFor("fact-check", DEFAULTS.checkOut),
     researchPassUsd: (research[0]?.n ?? 0) >= MIN_SAMPLES ? research[0].avg : DEFAULTS.researchPassUsd,
     sweepUsd: (sweep[0]?.n ?? 0) >= MIN_SAMPLES ? sweep[0].avg : DEFAULTS.sweepUsd,
+    followUpUsd: (followUp[0]?.n ?? 0) >= MIN_SAMPLES ? followUp[0].avg : DEFAULTS.followUpUsd,
     correctionRate: (correction[0]?.memos ?? 0) >= MIN_SAMPLES ? correction[0].corrected / correction[0].memos : DEFAULTS.correctionRate,
     calibration,
     basis: used ? ("history" as const) : ("defaults" as const),
   };
 }
 
-type Checkpoint = { research?: Record<string, string>; sweep?: unknown; draft?: unknown; checked?: unknown };
+type Checkpoint = { research?: Record<string, string>; sweep?: unknown; draft?: unknown; checked?: unknown; followUp?: unknown };
 
 /** Projected cost of running (or, for a paused run, finishing) this analysis. */
 export async function estimateAnalysisCost(analysisId: string): Promise<CostEstimate> {
@@ -155,7 +162,11 @@ export async function estimateAnalysisCost(analysisId: string): Promise<CostEsti
   // 3. Memo, fact-check, and (sometimes) a corrected memo with a second check.
   if (done.draft) reused.push("draft memo");
   else lines.push({ label: "Writing the memo", usd: price("main", docs + OVERHEAD.memo, h.memoOut) });
-  const correction = price("main", docs + OVERHEAD.correction, h.memoOut) + price("main", docs + OVERHEAD.check, h.checkOut);
+  // The correction is sent the checked draft (about the size of a memo) along with the documents.
+  const correction = price("main", docs + OVERHEAD.correction + h.memoOut, h.memoOut) + price("main", docs + OVERHEAD.check, h.checkOut);
+  if (!done.followUp && !done.checked && env.webResearchEnabled) {
+    lines.push({ label: "Follow-up checks on the draft's open claims", usd: h.followUpUsd, note: "Up to 10 searches on the claims the draft relies on but could not confirm" });
+  }
   if (done.checked) reused.push("fact-check");
   else {
     lines.push({ label: "Fact-check", usd: price("main", docs + OVERHEAD.check, h.checkOut) });

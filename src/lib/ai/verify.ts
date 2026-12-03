@@ -330,12 +330,14 @@ export function summarise(
   };
 }
 
-export function correctionsBlock(issues: Issue[]): string {
+export function correctionsBlock(issues: Issue[], draft?: Memo): string {
   return `## Corrections required by the independent fact-checker
-Your previous draft of this memo failed verification. Rewrite the complete memo and fix every issue below:
+Your previous draft of this memo failed verification. ${draft ? "It is reproduced below. Return the complete corrected memo: fix every issue listed, change whatever follows from those fixes (scores, confidence, red flags, reasons, the recommendation and the founder email), and keep everything else exactly as it is, including evidence ids. Text that passed the check should not be rewritten." : "Rewrite the complete memo and fix every issue below."}
 - For an unsupported or fabricated claim, remove it, or restate it accurately with a correct source and an exact quote. You may also mark it NEEDS_VERIFICATION and turn it into an information request.
 - Do not introduce any new unsourced claims.
 - Re-check that the recommendation still follows from the verified evidence and the decision rules.
 
-${issues.map((i, n) => `${n + 1}. [${i.severity} · ${i.problem}] ${i.location}: "${i.excerpt}". ${i.explanation} Correction: ${i.correction}`).join("\n")}`;
+${issues.map((i, n) => `${n + 1}. [${i.severity} · ${i.problem}] ${i.location}: "${i.excerpt}". ${i.explanation} Correction: ${i.correction}`).join("\n")}${
+    draft ? `\n\n## Your previous draft\n\`\`\`json\n${JSON.stringify({ ...draft, meme: undefined })}\n\`\`\`` : ""
+  }`;
 }

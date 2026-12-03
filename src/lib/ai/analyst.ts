@@ -22,7 +22,8 @@ import { cleanDomain, inspectLogo, logoFromWebsite, websiteFromText } from "../d
 import { refreshSlug } from "../deals/slug";
 import { sendAnalysisProblem, sendAnalysisReady } from "../mailer";
 import { FEEDBACK_AREA_LABEL } from "../feedback/options";
-import { automatedChecks, correctionsBlock, modelFactCheck, sourceTexts, summarise, type VerificationReport } from "./verify";
+import { automatedChecks, correctionsBlock, modelFactCheck, sourceTexts, summarise, type Issue, type VerificationReport } from "./verify";
+import { FOLLOW_UP_EXTRACT_PROMPT, FollowUpSchema, applyFollowUp, claimsToCheck, followUpBudget, followUpPrompt, followUpSection, validateChecks, type FollowUpCheck } from "./followup";
 import { CompetitorSweepSchema, FingerprintSchema, MemoSchema, normaliseMemo, scoreBasis, type CompetitorSweep, type Fingerprint, type Memo } from "./schema";
 
 import {
@@ -66,6 +67,47 @@ async function notifyStarter(userId: string | null, send: (to: string, firstName
 const PASS_LABEL: Record<Pass, string> = { science: "science and regulatory", founders: "founder and management", ip: "patent and IP", market: "market", company: "company track record" };
 /** The web research passes every analysis runs (plus the competitor sweep). */
 const PASSES = ["science", "founders", "ip", "market", "company"] as const;
+
+/** What each research pass covers, so the parallel passes divide the work instead of repeating it. */
+const PASS_SCOPE: Record<Pass | "competitors", string> = {
+  science: "science and regulatory: target, mechanism, literature, preclinical and clinical evidence in the field, regulatory pathway and precedents",
+  founders: "founders and management: the people, their track records and prior companies",
+  ip: "patents and IP: the company's patents, freedom to operate, licences",
+  market: "market: epidemiology, standard of care, pricing and reimbursement, market size",
+  company: "company track record: the company's identity, history, funding, partnerships, news and how its own story checks out",
+  competitors: "competitors: companies with the same target, mechanism or product, their funding, investors and outcomes",
+};
+function scopeNote(k: Pass | "competitors"): string {
+  const others = (Object.keys(PASS_SCOPE) as (Pass | "competitors")[]).filter((x) => x !== k).map((x) => `- ${PASS_SCOPE[x]}`);
+  return `## Your scope
+You cover ${PASS_SCOPE[k]}. These run in parallel and are covered by other researchers, so do not spend searches on them:
+${others.join("\n")}
+The registry data, if given, already lists the company's registered trials, FDA records for the field and papers naming the company: build on it rather than searching for the same records again.`;
+}
+
+/**
+ * Search budget per pass. The company-history pass gets less for a company with almost no
+ * public record (no registered trials, no papers naming it, preclinical), where extra
+ * searches find nothing; field-level passes keep their full budget whatever the company.
+ */
+export function passBudget(k: Pass | "competitors", footprint: { ownTrials: number; papers: number; early: boolean } | null) {
+  const thin = !!footprint && footprint.ownTrials === 0 && footprint.papers === 0 && footprint.early;
+  if (k === "competitors") return { search: 15, fetch: 8 };
+  if (k === "company" && thin) return { search: 4, fetch: 2 };
+  return { search: 8, fetch: 5 };
+}
+
+/** How much public record the company has, read from the registry block. */
+export function footprintOf(registry: string | null, stage: string | null | undefined) {
+  if (!registry) return null;
+  const section = (title: RegExp) => registry.split(/\n### /).find((x) => title.test(x.split("\n")[0])) ?? "";
+  const items = (t: string) => t.split("\n").filter((l) => l.startsWith("- ")).length;
+  return {
+    ownTrials: items(section(/^ClinicalTrials\.gov: trials sponsored by/)),
+    papers: items(section(/^PubMed: papers naming/)),
+    early: /pre-?clinical|discovery|seed|pre-?seed|research|concept/i.test(stage ?? ""),
+  };
+}
 
 const RECOMMENDATION_TEXT: Record<Memo["recommendation"], string> = {
   REJECT: "recommends declining",
@@ -152,7 +194,7 @@ export async function fingerprint(docs: ContentBlock[]): Promise<Fingerprint> {
     tier: "fast",
     step: "reading the materials",
     effort: "low",
-    maxTokens: 8000,
+    maxTokens: 12000,
     content: [...docs, { type: "text", text: FINGERPRINT_PROMPT }],
   });
   return { ...data, tags: data.tags.map((t) => t.toLowerCase().trim()).filter(Boolean).slice(0, 15) };
@@ -345,13 +387,13 @@ export async function ensureDealLogo(dealId: string): Promise<void> {
 }
 
 /** Science, regulatory precedent, licensing comps and contradictions. */
-function researchBrief(companyName: string, input: ContentBlock[]) {
-  return webResearch("research: science", `Company under review: ${companyName}.\n\n${RESEARCH_PROMPT}\n\n${SOURCE_GUIDANCE}`, input, { search: 8, fetch: 5 });
+function researchBrief(companyName: string, input: ContentBlock[], limits = passBudget("science", null)) {
+  return webResearch("research: science", `Company under review: ${companyName}.\n\n${RESEARCH_PROMPT}\n\n${scopeNote("science")}\n\n${SOURCE_GUIDANCE}`, input, limits);
 }
 
 /** Dedicated diligence passes: founders and management, IP, market. */
-function diligenceResearch(step: string, prompt: string, companyName: string, input: ContentBlock[]) {
-  return webResearch(step, `Company under review: ${companyName}.\n\n${prompt}\n\n${SOURCE_GUIDANCE}`, input, { search: 8, fetch: 5 });
+function diligenceResearch(step: string, prompt: string, companyName: string, input: ContentBlock[], pass: Pass, limits = passBudget(pass, null)) {
+  return webResearch(step, `Company under review: ${companyName}.\n\n${prompt}\n\n${scopeNote(pass)}\n\n${SOURCE_GUIDANCE}`, input, limits);
 }
 
 /**
@@ -374,7 +416,7 @@ const cleanUrl = (u: string) => u.replace(/[.,;]+$/, "");
  * table. Entries whose sources do not appear in the research notes are dropped.
  */
 export async function competitorSweep(companyName: string, docs: ContentBlock[]): Promise<{ notes: string; sweep: CompetitorSweep } | null> {
-  const notes = await webResearch("research: competitors", `Company under review: ${companyName}.\n\n${COMPETITOR_SWEEP_PROMPT}\n\n${SOURCE_GUIDANCE}`, docs, { search: 15, fetch: 8 });
+  const notes = await webResearch("research: competitors", `Company under review: ${companyName}.\n\n${COMPETITOR_SWEEP_PROMPT}\n\n${scopeNote("competitors")}\n\n${SOURCE_GUIDANCE}`, docs, passBudget("competitors", null));
   if (!notes) return null;
   const { data } = await structuredCall({
     schema: CompetitorSweepSchema,
@@ -740,6 +782,8 @@ export type Checkpoint = {
   draft?: { memo: Memo; model: string; docsKey: string };
   /** The fact-checked memo; final = corrections (if any) done and re-checked. */
   checked?: { memo: Memo; report: VerificationReport; docsKey: string; final: boolean };
+  /** Follow-up research on the draft's open claims, for the same draft. */
+  followUp?: { docsKey: string; notes: string | null; checks: FollowUpCheck[] };
   /** Text a step had streamed when the server stopped, keyed by step (see partial.ts). */
   partial?: Record<string, { text: string; at: string }>;
   /** How many server restarts this analysis has resumed from. */
@@ -880,6 +924,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
 
     // Fingerprint the deal (once, or again when new materials arrive) to find precedents.
     let probe: { sector: string | null; modality: string | null; indication: string | null; tags: string[] } = deal;
+    let stage: string | null = deal.stage;
     const placeholder = hasPlaceholderName(deal);
     let portfolioContext: string | null = null;
     const failedResearch: string[] = [];
@@ -902,6 +947,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       });
       if (fp) {
         probe = { sector: fp.sector, modality: fp.modality, indication: fp.indication, tags: fp.tags };
+        stage = fp.stage ?? stage;
         const foundName = fp.companyName?.trim();
         const rename = placeholder && !!foundName;
         if (rename) companyName = foundName;
@@ -1105,6 +1151,10 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
         ...(registry ? [{ type: "text" as const, text: `${registry}\n\nBuild on this registry data: verify it, explain what it means for the company, and search for what it cannot show.` }] : []),
         ...(analysis.instructions ? [{ type: "text" as const, text: `## The Genesys team's instructions for this analysis (apply them to your research where relevant)\n${analysis.instructions}` }] : []),
       ];
+      const footprint = footprintOf(registry, stage);
+      if (footprint && passBudget("company", footprint).search < passBudget("company", null).search) {
+        await logStep(analysisId, "Little public record found for the company (no registered trials or papers); the company-history search is kept short", "info");
+      }
       const run = (k: Pass): Promise<string | null> =>
         k === "science" ? researchBrief(companyName, input)
         : diligenceResearch(
@@ -1112,6 +1162,8 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
             k === "founders" ? FOUNDER_RESEARCH_PROMPT : k === "ip" ? IP_RESEARCH_PROMPT : k === "company" ? COMPANY_RESEARCH_PROMPT : MARKET_RESEARCH_PROMPT,
             companyName,
             input,
+            k,
+            passBudget(k, footprint),
           );
       const [, swept] = await Promise.all([
         Promise.all(
@@ -1151,7 +1203,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
     ).filter(([, v]) => v) as [string, string][];
     const researchText: string | null = legacy ?? (sections.length ? sections.map(([h, v]) => `## ${h}\n\n${v}`).join("\n\n") : null);
     // Registry data goes first: it is primary-source and citable.
-    const research: string | null = [registry, researchText].filter(Boolean).join("\n\n") || null;
+    let research: string | null = [registry, researchText].filter(Boolean).join("\n\n") || null;
     const competitors: CompetitorSweep | null = sweepDone?.sweep ?? null;
     const competitorNotes: string | null = sweepDone?.notes || null;
     // Keep the research on this version straight away, so a later re-run can find it.
@@ -1160,7 +1212,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       data: { research, registryData: registry, competitorNotes, competitors: (competitors ?? undefined) as unknown as Prisma.InputJsonValue },
     });
     // Everything retrieved from the web is a citable source for the fact-check.
-    const webSources = [research, competitorNotes].filter(Boolean).join("\n\n") || null;
+    let webSources = [research, competitorNotes].filter(Boolean).join("\n\n") || null;
 
     await setProgress(analysisId, prior.length ? "Writing the memo with the new information" : "Writing the memo", "writing");
     const firmContext = await buildFirmContext({
@@ -1235,6 +1287,62 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
     const usage = { ...draft.usage };
     const model = draft.model;
 
+    // ── Follow-up research: one focused search round on the claims the draft rests on but
+    // could not confirm. Confirmed claims are marked verified; contradicted ones must be corrected.
+    const companyDomain = cleanDomain(deal.website ?? memo.company.website ?? "") || null;
+    const savedFollow = draftSource?.followUp?.docsKey === docsKey ? draftSource.followUp : undefined;
+    let followNotes: string | null = savedFollow?.notes ?? null;
+    let followChecks: FollowUpCheck[] = savedFollow?.checks ?? [];
+    let followIssues: Issue[] = [];
+    const open = claimsToCheck(memo);
+    if (savedFollow) {
+      if (savedFollow.notes) await logStep(analysisId, "Re-using the follow-up checks done before the interruption", "info");
+    } else if (env.webResearchEnabled && open.length) {
+      await setProgress(analysisId, "Checking the draft's open claims on the web", "researching");
+      const tFu = Date.now();
+      await logStep(analysisId, `Checking ${plural(open.length, "claim")} the draft relies on but could not confirm: ${open.map((c) => c.id).join(", ")}`, "start");
+      try {
+        followNotes = await webResearch("research: follow-up", followUpPrompt(companyName, open), researchInput(dossier, blocks), followUpBudget(open.length));
+        if (followNotes) {
+          const { data } = await structuredCall({
+            schema: FollowUpSchema,
+            tier: "fast",
+            step: "follow-up extraction",
+            effort: "low",
+            maxTokens: 8000,
+            content: [{ type: "text", text: `${FOLLOW_UP_EXTRACT_PROMPT}\n\nClaim ids: ${open.map((c) => c.id).join(", ")}\n\n## Follow-up research notes\n${followNotes}` }],
+          });
+          followChecks = validateChecks(data, open, followNotes, companyDomain);
+        }
+      } catch (err) {
+        if (isCreditError(err) || isCreditLimitError(err) || err instanceof RegionError) throw err;
+        console.error("[analyst] follow-up research failed; continuing without it", err);
+        await logStep(analysisId, `Couldn't complete the follow-up checks; the fact-check will flag the open claims instead (${errorDetail(err).slice(0, 160)})`, "warn");
+      }
+      await saveCheckpoint(analysisId, { followUp: { docsKey, notes: followNotes, checks: followChecks } });
+      await saveTiming(analysisId, "Follow-up checks", Date.now() - tFu);
+      const count = (v: FollowUpCheck["verdict"]) => followChecks.filter((c) => c.verdict === v).length;
+      if (followNotes) {
+        await logStep(
+          analysisId,
+          `Follow-up checks done: ${count("CONFIRMED")} confirmed by an independent source, ${count("CONTRADICTED")} contradicted, ${count("NOT_FOUND")} not found, ${count("NOT_PUBLIC")} not checkable publicly (${fmtElapsed(Date.now() - tFu)})`,
+          count("CONTRADICTED") ? "warn" : "done",
+        );
+      }
+    }
+    if (followChecks.length) {
+      const applied = applyFollowUp(memo, followChecks);
+      memo = applied.memo;
+      followIssues = applied.issues;
+    }
+    if (followNotes) {
+      // The notes become a source like any other research, for the fact-check and any correction.
+      research = [research, followUpSection(followNotes)].filter(Boolean).join("\n\n");
+      webSources = [research, competitorNotes].filter(Boolean).join("\n\n");
+      underwriteArgs.research = research;
+      await db.analysis.update({ where: { id: analysisId }, data: { research } });
+    }
+
     // ── Verification: deterministic checks + independent fact-check, one revision if needed.
     await setProgress(analysisId, "Fact-checking every claim against the sources", "checking");
     const tFc = Date.now();
@@ -1254,7 +1362,9 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
         console.error("[analyst] fact-check failed", err);
         return null;
       });
-      return { memo: auto.sanitized, report: summarise(auto, fact, auto.sanitized, revisions) };
+      // Contradictions found by the follow-up checks count as serious issues on the first check.
+      const automated = revisions === 0 && followIssues.length ? { ...auto, issues: [...auto.issues, ...followIssues] } : auto;
+      return { memo: auto.sanitized, report: summarise(automated, fact, auto.sanitized, revisions) };
     };
     // A fact-check (and correction) finished before an interruption, for the same draft, is reused.
     const savedChecked = draftSource?.checked?.docsKey === docsKey ? draftSource.checked : undefined;
@@ -1286,7 +1396,8 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
         const tFix = Date.now();
         await logStep(analysisId, "Rewriting the memo to fix the serious points", "start");
         const fixSections = sectionLogger("Correcting the memo");
-        const revised = await writeMemo({ corrections: correctionsBlock(serious), onSection: fixSections }, "memo-correction");
+        // The correction edits the checked draft rather than starting again, so what passed stays as it was.
+        const revised = await writeMemo({ corrections: correctionsBlock(serious, checked.memo), onSection: fixSections }, "memo-correction");
         await fixSections.end();
         usage.input_tokens += revised.usage.input_tokens;
         usage.output_tokens += revised.usage.output_tokens;
@@ -1311,9 +1422,12 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       [
         ...sections.map(([label, text]) => ({ label, text })),
         { label: "Competitor sweep", text: competitorNotes },
+        { label: "Follow-up checks", text: followNotes },
+        { label: "Registry lookups", text: registry },
       ],
       memo.evidence ?? [],
-      cleanDomain(deal.website ?? memo.company.website ?? "") || null,
+      companyDomain,
+      JSON.stringify(memo),
     );
     // Scores stated with more confidence than their evidence supports, and decisive scores on thin evidence.
     const basis = scoreBasis(memo);

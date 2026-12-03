@@ -173,20 +173,29 @@ export type StructuredArgs<S extends z.ZodType> = Parameters<typeof structuredCa
 
 /**
  * The request a structured call would make, for the Message Batches API: half price,
- * results within 24 hours, no streaming. Uses the same constrained output format as a
- * live call (validated and repaired here), without the server-side fallback, which
- * batches do not accept.
+ * results within 24 hours, no streaming. Uses the same output mode as a live call
+ * (validated and repaired here), without the server-side fallback, which batches do
+ * not accept.
  */
 export function batchParams<S extends z.ZodType>(args: StructuredArgs<S>): Anthropic.Beta.Messages.BatchCreateParams.Request["params"] {
+  const json = args.mode === "json" || TOO_COMPLEX.has(args.schema);
   return {
     model: args.tier === "fast" ? env.anthropicFastModel : env.anthropicModel,
     max_tokens: args.maxTokens ?? 64000,
     thinking: { type: "adaptive" },
-    // Constrained structured output, as in a live call; the parser still repairs and validates.
-    output_config: { effort: args.effort, format: betaZodOutputFormat(args.schema) },
+    // The same output mode as the live call: a strict format where the schema compiles, and
+    // JSON validated and repaired here where it is too large for strict mode (the memo).
+    output_config: json ? { effort: args.effort } : { effort: args.effort, format: betaZodOutputFormat(args.schema) },
     inference_geo: INFERENCE_GEO,
     ...(args.system ? { system: args.system } : {}),
-    messages: [{ role: "user", content: args.content }],
+    messages: [
+      {
+        role: "user",
+        content: json
+          ? [...args.content, { type: "text", text: `Return only one JSON object, with no other text, that matches this JSON Schema exactly:\n${JSON.stringify(z.toJSONSchema(args.schema))}` }]
+          : args.content,
+      },
+    ],
   };
 }
 

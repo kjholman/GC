@@ -78,6 +78,11 @@ export type SourceQuality = {
   weakAreas: string[];
   /** Key memo claims sourced to the web whose only URLs are tier 3. */
   weakClaims: { id: string; claim: string; url: string }[];
+  /**
+   * What each research area contributed: distinct sources found, how many of them the
+   * final memo cites, and how many are tier 1 or 2. Shows which passes earn their cost.
+   */
+  byArea?: { label: string; sources: number; cited: number; reliable: number }[];
 };
 
 /** Summarises the reliability of the web sources behind an analysis. */
@@ -85,14 +90,19 @@ export function sourceQuality(
   areas: { label: string; text: string | null | undefined }[],
   evidence: { id: string; claim: string; sourceType: string; sourceRef: string }[],
   companyDomain?: string | null,
+  /** The final memo as text, to find which sources it cites anywhere (ledger, tables, prose). */
+  memoText?: string,
 ): SourceQuality {
   const all = new Set<string>();
   const weakAreas: string[] = [];
+  const cited = new Set([...(memoText ?? "").matchAll(URL_RE), ...evidence.flatMap((e) => [...e.sourceRef.matchAll(URL_RE)])].map((m) => clean(m[0])));
+  const byArea: NonNullable<SourceQuality["byArea"]> = [];
   for (const a of areas) {
     if (!a.text) continue;
     const urls = [...new Set([...a.text.matchAll(URL_RE)].map((m) => clean(m[0])))];
     urls.forEach((u) => all.add(u));
     if (urls.length >= 2 && urls.every((u) => tierOf(u, companyDomain) === 3)) weakAreas.push(a.label);
+    byArea.push({ label: a.label, sources: urls.length, cited: urls.filter((u) => cited.has(u)).length, reliable: urls.filter((u) => tierOf(u, companyDomain) !== 3).length });
   }
   const byTier = { "1": 0, "2": 0, "3": 0 } as Record<"1" | "2" | "3", number>;
   for (const u of all) byTier[String(tierOf(u, companyDomain)) as "1" | "2" | "3"]++;
@@ -102,7 +112,7 @@ export function sourceQuality(
       const urls = [...e.sourceRef.matchAll(URL_RE)].map((m) => clean(m[0]));
       return urls.length && urls.every((u) => tierOf(u, companyDomain) === 3) ? [{ id: e.id, claim: e.claim, url: urls[0] }] : [];
     });
-  return { total: all.size, byTier, reliableShare: all.size ? (byTier["1"] + byTier["2"]) / all.size : 0, weakAreas, weakClaims };
+  return { total: all.size, byTier, reliableShare: all.size ? (byTier["1"] + byTier["2"]) / all.size : 0, weakAreas, weakClaims, byArea };
 }
 
 /** Guidance on sources, added to every research prompt. */

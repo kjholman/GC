@@ -1,9 +1,11 @@
 import { Paged } from "@/components/Pager";
 import Link from "next/link";
 import { db } from "@/lib/db";
+import { Prisma } from "@prisma/client";
 import { requireRole } from "@/lib/auth/session";
 import { Card, PageHeader, SectionTitle, cx } from "@/components/ui";
 import { formatUsd } from "@/lib/ai/usage";
+import type { SourceQuality } from "@/lib/ai/sources";
 import { Pagination } from "@/components/Pagination";
 import { fmtDate } from "@/components/ui";
 
@@ -65,6 +67,7 @@ export default async function CostsPage({ searchParams }: PageProps<"/administra
       FROM "AiUsage" WHERE "createdAt" >= ${from} AND "createdAt" < ${to}
       GROUP BY "step" ORDER BY usd DESC`,
   ]);
+  const contribution = await researchContribution(from, to);
   const sum = total._sum.usd ?? 0;
   const maxDay = Math.max(0.01, ...byDay.map((d) => d.usd));
   const maxDeal = Math.max(0.01, ...byDeal.map((d) => d.usd));
@@ -235,6 +238,90 @@ export default async function CostsPage({ searchParams }: PageProps<"/administra
           </div>
         )}
       </Card>
+
+      <Card pad={false} className="mt-8">
+        <div className="px-6 pt-6">
+          <SectionTitle eyebrow="Research" title="What each research step contributes" />
+          <p className="-mt-2 mb-4 text-[12.5px] text-muted">
+            For the analyses finished in this period: the sources each step found, how many the final memo cites, how many are primary or established, and what the step costs per analysis. A step whose sources are rarely cited is a candidate to shorten or merge.
+          </p>
+        </div>
+        {contribution.length === 0 ? (
+          <p className="border-t border-line px-6 py-5 text-[13px] text-muted">Shown once analyses with source tracking have finished.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[720px] text-left text-[13px]">
+              <thead>
+                <tr className="border-y border-line text-[11px] uppercase tracking-[0.12em] text-muted">
+                  <th className="py-3 pr-4 pl-6 font-semibold">Step</th>
+                  <th className="px-4 py-3 text-right font-semibold">Analyses</th>
+                  <th className="px-4 py-3 text-right font-semibold">Sources per analysis</th>
+                  <th className="px-4 py-3 text-right font-semibold">Cited in the memo</th>
+                  <th className="px-4 py-3 text-right font-semibold">Primary or established</th>
+                  <th className="px-4 py-3 text-right font-semibold">Cost per analysis</th>
+                  <th className="py-3 pr-6 pl-4 text-right font-semibold">Cost per cited source</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-line">
+                {contribution.map((r) => (
+                  <tr key={r.label}>
+                    <td className="py-2.5 pr-4 pl-6 text-ink">{r.label.replace(/ \(.*\)$/, "")}</td>
+                    <td className="px-4 py-2.5 text-right tabular text-ink-soft">{r.runs}</td>
+                    <td className="px-4 py-2.5 text-right tabular text-ink-soft">{(r.sources / r.runs).toFixed(1)}</td>
+                    <td className={cx("px-4 py-2.5 text-right tabular", r.sources && r.cited / r.sources < 0.15 ? "text-warn" : "text-ink-soft")}>{r.sources ? `${Math.round((r.cited / r.sources) * 100)}%` : "n/a"}</td>
+                    <td className="px-4 py-2.5 text-right tabular text-ink-soft">{r.sources ? `${Math.round((r.reliable / r.sources) * 100)}%` : "n/a"}</td>
+                    <td className="px-4 py-2.5 text-right tabular text-ink">{r.usd == null ? "free" : formatUsd(r.usd)}</td>
+                    <td className="py-2.5 pr-6 pl-4 text-right tabular text-muted">{r.usd == null ? "free" : r.cited ? formatUsd((r.usd * r.runs) / r.cited) : "n/a"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
     </>
   );
+}
+
+/** The usage steps behind each research area of an analysis (registry lookups cost nothing). */
+const AREA_STEPS: Record<string, string[] | null> = {
+  "Science and regulatory brief": ["research: science"],
+  "Founders and management research": ["research: founders"],
+  "Intellectual property research": ["research: patents"],
+  "Market and epidemiology research": ["research: market"],
+  "Company track record (independent sources, with the deck's claims checked)": ["research: company"],
+  "Competitor sweep": ["research: competitors", "competitor table"],
+  "Follow-up checks": ["research: follow-up", "follow-up extraction"],
+  "Registry lookups": null,
+};
+
+async function researchContribution(from: Date, to: Date) {
+  const analyses = await db.analysis.findMany({
+    where: { status: "COMPLETE", completedAt: { gte: from, lt: to }, sourceQuality: { not: Prisma.DbNull } },
+    select: { id: true, sourceQuality: true },
+  });
+  const rows = new Map<string, { label: string; runs: number; sources: number; cited: number; reliable: number; ids: string[] }>();
+  for (const a of analyses) {
+    for (const x of (a.sourceQuality as SourceQuality | null)?.byArea ?? []) {
+      const r = rows.get(x.label) ?? { label: x.label, runs: 0, sources: 0, cited: 0, reliable: 0, ids: [] };
+      r.runs++;
+      r.sources += x.sources;
+      r.cited += x.cited;
+      r.reliable += x.reliable;
+      r.ids.push(a.id);
+      rows.set(x.label, r);
+    }
+  }
+  const ids = analyses.map((a) => a.id);
+  const spend = ids.length
+    ? await db.aiUsage.groupBy({ by: ["step", "analysisId"], where: { analysisId: { in: ids }, step: { in: Object.values(AREA_STEPS).flatMap((s) => s ?? []) } }, _sum: { usd: true } })
+    : [];
+  return [...rows.values()]
+    .map((r) => {
+      const steps = AREA_STEPS[r.label];
+      const ran = new Set(r.ids);
+      const usd = steps ? spend.filter((x) => x.analysisId && ran.has(x.analysisId) && steps.includes(x.step)).reduce((t, x) => t + (x._sum.usd ?? 0), 0) / r.runs : null;
+      return { ...r, usd };
+    })
+    .sort((a, b) => (b.usd ?? 0) - (a.usd ?? 0));
 }

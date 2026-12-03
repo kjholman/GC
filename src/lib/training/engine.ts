@@ -450,7 +450,7 @@ async function runBatched(runId: string, firmContext: string) {
     const r = results.get(row.id);
     if (r?.type !== "succeeded") continue; // an ungraded memo still counts for agreement
     try {
-      const { data } = await parseBatchMessage({ schema: GradeSchema, step: "memo grading", effort: "low", content: [] }, r.message);
+      const { data } = await parseBatchMessage({ schema: GradeSchema, step: "memo grading", effort: "medium", content: [] }, r.message);
       await saveGrade(row.id, gradeResult(data));
     } catch (err) {
       console.error("[backtest] could not read a grade", row.id, err);

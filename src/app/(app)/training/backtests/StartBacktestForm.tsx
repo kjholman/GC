@@ -7,7 +7,7 @@ import { useConfirmSubmit } from "@/components/Confirm";
 
 /** Rough cost per screening (memo) and per grade, in US$, at standard prices. */
 const PER_MEMO = [1, 2] as const;
-const PER_GRADE = 0.1;
+const PER_GRADE = 0.15;
 
 export function StartBacktestForm({ eligible }: { eligible: number }) {
   const [state, action, pending] = useActionState<TrainState, FormData>(startBacktestAction, { ok: false });

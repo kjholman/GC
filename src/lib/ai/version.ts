@@ -7,6 +7,7 @@ import * as prompts from "./prompts";
 import { VERIFIER_PROMPT } from "./verify";
 import { GRADER_PROMPT, RUBRIC } from "./rubric";
 import { SOURCE_GUIDANCE } from "./sources";
+import { FOLLOW_UP_EXTRACT_PROMPT, FollowUpSchema } from "./followup";
 import { CompetitorSweepSchema, FingerprintSchema, MemoSchema, VerificationSchema } from "./schema";
 import { embeddingProvider } from "./embeddings";
 import { RETRIEVAL_VERSION } from "../training/retrieval";
@@ -22,7 +23,7 @@ import { RETRIEVAL_VERSION } from "../training/retrieval";
  * - configKey: the prompt version plus the models, effort, web research and
  *   retrieval settings. An accuracy test validates one configKey.
  */
-export const PROMPT_TEMPLATE_REVISION = 7;
+export const PROMPT_TEMPLATE_REVISION = 8; // 8: research scopes, follow-up checks, corrections edit the draft
 
 const hash = (s: string, n = 10) => createHash("sha256").update(s).digest("hex").slice(0, n);
 
@@ -33,8 +34,8 @@ export function promptVersion(): string {
     .filter(([, v]) => typeof v === "string")
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([k, v]) => `${k}=${v as string}`);
-  const schemas = [MemoSchema, FingerprintSchema, VerificationSchema, CompetitorSweepSchema].map((s) => JSON.stringify(z.toJSONSchema(s)));
-  cachedPrompt = `p${hash([...texts, VERIFIER_PROMPT, GRADER_PROMPT, JSON.stringify(RUBRIC), SOURCE_GUIDANCE, ...schemas, `templates=${PROMPT_TEMPLATE_REVISION}`].join("\n\u0000"), 8)}`;
+  const schemas = [MemoSchema, FingerprintSchema, VerificationSchema, CompetitorSweepSchema, FollowUpSchema].map((s) => JSON.stringify(z.toJSONSchema(s)));
+  cachedPrompt = `p${hash([...texts, VERIFIER_PROMPT, GRADER_PROMPT, FOLLOW_UP_EXTRACT_PROMPT, JSON.stringify(RUBRIC), SOURCE_GUIDANCE, ...schemas, `templates=${PROMPT_TEMPLATE_REVISION}`].join("\n\u0000"), 8)}`;
   return cachedPrompt;
 }
 

@@ -23,8 +23,10 @@ import type { VerificationReport } from "./verify";
 const EXAMPLES = 3;
 
 /** Changes whenever the grader's instructions, rubric or model change. */
+const GRADER_EFFORT = "medium" as const;
+
 export function graderVersion() {
-  return `g${createHash("sha256").update([GRADER_PROMPT, JSON.stringify(RUBRIC), env.anthropicModel].join("\n")).digest("hex").slice(0, 8)}`;
+  return `g${createHash("sha256").update([GRADER_PROMPT, JSON.stringify(RUBRIC), env.anthropicModel, GRADER_EFFORT].join("\n")).digest("hex").slice(0, 8)}`;
 }
 
 const cut = (t: string | null | undefined, n: number) => {
@@ -94,7 +96,7 @@ export async function gradeArgs(input: GradeInput): Promise<StructuredArgs<typeo
     "```",
     `Grade all ${RUBRIC_IDS.length} criteria: ${RUBRIC_IDS.join(", ")}.`,
   ].filter(Boolean).join("\n\n");
-  return { schema: GradeSchema, step: "memo grading", effort: "low", maxTokens: 8000, content: [{ type: "text", text }] };
+  return { schema: GradeSchema, step: "memo grading", effort: GRADER_EFFORT, maxTokens: 12000, content: [{ type: "text", text }] };
 }
 
 /** Grades one memo; returns the grades by criterion, their mean and the summary. */
