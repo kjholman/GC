@@ -26,9 +26,9 @@ import { sendAnalysisProblem, sendAnalysisReady } from "../mailer";
 import { FEEDBACK_AREA_LABEL } from "../feedback/options";
 import { FACT_CHECK_EFFORT, automatedChecks, correctionsBlock, modelFactCheck, sourceTexts, summarise, type Issue, type VerificationReport } from "./verify";
 import { checkQuotesOnPages, pageChecksEnabled, quoteOnPage } from "./pagecheck";
-import { borderline, compareOpinion, type SecondOpinionRecord } from "./second";
+import { compareOpinion, secondViewReason, type SecondOpinionRecord } from "./second";
 import { FOLLOW_UP_EXTRACT_PROMPT, FollowUpSchema, applyFollowUp, claimsToCheck, followUpBudget, followUpPrompt, followUpSection, validateChecks, type FollowUpCheck } from "./followup";
-import { CompetitorSweepSchema, SecondOpinionSchema, FingerprintSchema, MemoSchema, normaliseMemo, scoreBasis, type CompetitorSweep, type Fingerprint, type Memo } from "./schema";
+import { CompetitorSweepSchema, ResearchPlanSchema, type ResearchPlan, SecondOpinionSchema, FingerprintSchema, MemoSchema, normaliseMemo, scoreBasis, type CompetitorSweep, type Fingerprint, type Memo, MemoPatchSchema, applyMemoPatch } from "./schema";
 
 import {
   ANALYST_PROFILE,
@@ -46,6 +46,7 @@ import {
   firmContextBlock,
   precedentsBlock,
   SECOND_OPINION_PROMPT,
+  RESEARCH_PLAN_PROMPT,
   RESEARCH_METHOD,
   RESEARCH_GAP_PROMPT,
   type CalibrationExample,
@@ -775,9 +776,66 @@ export async function underwrite(args: {
   onSection?: (key: string) => void;
   /** Accuracy tests: cache the firm context (same for every deal) and the documents (same for every repeat). */
   cache?: { firm?: boolean; docs?: boolean };
+  /** The questions research was set to settle. */
+  plan?: ResearchPlan | null;
+  /** Registry lookups, for the research plan. */
+  registry?: string | null;
 }) {
   const { data, usage, model } = await structuredCall(memoCallArgs(args));
   return { memo: normaliseMemo(data), usage, model };
+}
+
+/**
+ * A targeted correction: the memo request (same instructions, files and cached prefix) with
+ * the fact-check's issues and the draft, answered with only the sections that change. They
+ * are merged into the draft in code, so what passed the check is kept exactly and a few
+ * fixes cost a fraction of a full rewrite.
+ */
+export async function correctMemo(args: Parameters<typeof underwrite>[0], draft: Memo, issues: Issue[]) {
+  const base = memoCallArgs({ ...args, corrections: correctionsBlock(issues, draft, { patch: true }) });
+  const { data, usage, model } = await structuredCall({ ...base, schema: MemoPatchSchema, mode: "json", step: "memo correction" });
+  const { memo, changed } = applyMemoPatch(draft, data);
+  return { memo, usage, model, changed };
+}
+
+/** Words that must never reach an outside search: the firm, its terms and its internal criteria. */
+const CONFIDENTIAL_RE = /\bgenesys\b|\bthe firm\b|\bour (fund|firm|cheque|check|thesis|mandate|ownership|portfolio)\b|\bcheque\b|\bcheck size\b|\bownership target\b|\breturn hurdle\b|\bfollow-on reserves?\b|\bscreening bar\b/i;
+
+/** The plan's questions for one research area (or all of them, for the memo). */
+export function planBlock(plan: ResearchPlan, area: Pass | "competitors" | "memo"): string | null {
+  const qs = plan.questions.filter((q) => area === "memo" || q.area === area || (area === "competitors" && q.area === "market"));
+  if (!qs.length) return null;
+  const lines = qs.map((q, i) => `${i + 1}. ${q.question}\n   Why it matters: ${q.why}\n   What would settle it: ${q.whatWouldSettleIt}${area === "memo" ? ` (area: ${q.area})` : ""}`);
+  return area === "memo"
+    ? `## Decisive questions set before research\nBefore the research ran, these were judged the questions that would most change the call. Say in the analysis what the research and materials found on each; where one is still open, it belongs in gaps or information requests.\n${lines.join("\n")}`
+    : `## Decisive questions for your area\nAn analyst who read the company's full materials judged these the questions that would most change the investment call. Answer each one explicitly, with sources, before anything else in your scope.\n${lines.join("\n")}`;
+}
+
+/**
+ * The research plan: the memo's own instructions, firm context and files (the same request
+ * prefix, so this writes the cache the memo then reads), asked for the questions research
+ * must settle. Questions that mention the firm or its terms are dropped before they reach
+ * the research passes.
+ */
+export async function researchPlan(args: Parameters<typeof underwrite>[0]): Promise<{ plan: ResearchPlan; usage: Anthropic.Beta.BetaUsage; dropped: number }> {
+  // Only the shared prefix (instructions, firm context, files) is used; the memo task is replaced.
+  const base = memoCallArgs(args);
+  const notes = [
+    args.analystContext ? `## Note from the Genesys team\n${args.analystContext}` : "",
+    args.instructions ? `## Instructions from the Genesys team for this version\n${args.instructions}` : "",
+    args.registry ? `${args.registry}` : "",
+  ].filter(Boolean).join("\n\n");
+  const { data, usage } = await structuredCall({
+    schema: ResearchPlanSchema,
+    step: "research plan",
+    effort: env.analysisEffort,
+    mode: "json",
+    maxTokens: 16000,
+    system: base.system,
+    content: [...base.content.slice(0, -1), { type: "text", text: `${notes ? `${notes}\n\n` : ""}${RESEARCH_PLAN_PROMPT}` }],
+  });
+  const kept = data.questions.filter((q) => !CONFIDENTIAL_RE.test(`${q.question} ${q.why} ${q.whatWouldSettleIt}`)).slice(0, 12);
+  return { plan: { questions: kept }, usage, dropped: data.questions.length - kept.length };
 }
 
 /** The memo request itself, shared by live analyses, accuracy tests and batch requests. */
@@ -798,6 +856,7 @@ export function memoCallArgs(args: Parameters<typeof underwrite>[0]): Structured
     priorBlock ? `\n${priorBlock}` : "",
     args.competitors ? `\n${competitorBlock(JSON.stringify(args.competitors))}` : "\n(No competitive sweep was available. Base market.comparableOutcomes on the materials and research brief, and flag that a full competitor sweep is outstanding.)",
     precedents ? `\n${precedents}` : "\n(No sufficiently similar precedents in Genesys' deal archive; set portfolioFit.historicalPrecedents to an empty list.)",
+    args.plan?.questions.length ? `\n${planBlock(args.plan, "memo")}` : "",
     args.research
       ? `\n## Independent web research (science, founders, IP and market; compiled before this memo)\n${args.research}`
       : "\n(No independent web research for this analysis. Rely on the materials and your own knowledge, and flag anything that needs verification.)",
@@ -870,7 +929,8 @@ async function withFallbacks<T>(analysisId: string, what: string, attempts: { la
 /** Plain names for the memo's parts, shown in the live log as each is written. */
 const MEMO_SECTION_LABEL: Record<string, string> = {
   company: "company overview",
-  recommendation: "recommendation and score",
+  overallScore: "overall score",
+  recommendation: "recommendation",
   worthOurTime: "whether it is worth our time",
   executiveSummary: "executive summary",
   investmentHighlights: "investment highlights",
@@ -896,6 +956,8 @@ const MEMO_SECTION_LABEL: Record<string, string> = {
 
 type Pass = (typeof PASSES)[number];
 export type Checkpoint = {
+  /** The questions research was set to settle, for the same documents and note. */
+  plan?: { docsKey: string; plan: ResearchPlan };
   research?: Partial<Record<Pass, string>>;
   sweep?: { notes: string; sweep: CompetitorSweep };
   draft?: { memo: Memo; model: string; docsKey: string };
@@ -1220,6 +1282,15 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       },
     });
 
+    // The firm context is built before research: the research plan is written with the memo's
+    // own instructions, firm context and files, so it writes the cache the memo reads.
+    const firmContext = await buildFirmContext({
+      excludeDealId: deal.id,
+      focus: { sector: probe.sector, modality: probe.modality, indication: probe.indication, tags: probe.tags },
+      query: dossier?.slice(0, 8000) ?? null,
+    });
+    const docsKey = docsKeyFor(deal.documents.map((d) => d.id), [analysis.analystContext, analysis.instructions].filter(Boolean).join("\n") || null);
+
     // Web research: five passes in parallel. Anything already done (by this run before an
     // interruption, or by an earlier version) is reused; only missing passes run.
     const own = (analysis.checkpoint ?? {}) as Checkpoint;
@@ -1248,6 +1319,9 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       (refresh ? null : usable.map((a) => (a.checkpoint as Checkpoint | null)?.sweep).find(Boolean)) ??
       null;
     if (!sweepDone && legacySweep?.competitors) sweepDone = { notes: legacySweep.competitorNotes ?? "", sweep: legacySweep.competitors as CompetitorSweep };
+    // The research plan for these documents, if one was written before an interruption.
+    let plan: ResearchPlan | null =
+      [own, ...usable.map((a) => (a.checkpoint ?? {}) as Checkpoint)].find((c) => c.plan?.docsKey === docsKey)?.plan?.plan ?? null;
 
     // Research found on earlier versions but not yet on the deal is copied across, keeping its date.
     const foundAt = new Date(researchFrom?.completedAt ?? researchFrom?.createdAt ?? Date.now()).toISOString();
@@ -1322,18 +1396,47 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
         ...(analysis.instructions ? [{ type: "text" as const, text: `## The Genesys team's instructions for this analysis (apply them to your research where relevant)\n${analysis.instructions}` }] : []),
         ...(concerns ? [{ type: "text" as const, text: concerns }] : []),
       ];
+      // The research plan: the main model reads the full materials and sets the questions
+      // that would most change the call, so research goes after what decides this deal.
+      if (!plan) {
+        const tPlan = Date.now();
+        await logStep(analysisId, "Reading the full materials to set the questions research must settle", "start");
+        try {
+          const out = await researchPlan({
+            companyName, docs: blocks, firmContext, precedents, research: null,
+            analystContext: analysis.analystContext, instructions: analysis.instructions, registry,
+            cache: { docs: env.analysisEffort === FACT_CHECK_EFFORT },
+          });
+          plan = out.plan;
+          await saveCheckpoint(analysisId, { plan: { docsKey, plan } });
+          await logStep(
+            analysisId,
+            `Set ${plural(plan.questions.length, "question")} for the research${out.dropped ? ` (${out.dropped} left out because they referred to the firm)` : ""}${plan.questions[0] ? `; the most decisive: ${plan.questions[0].question}` : ""} (${fmtElapsed(Date.now() - tPlan)})`,
+            "done",
+          );
+          await saveTiming(analysisId, "Research plan", Date.now() - tPlan);
+        } catch (err) {
+          if (mustStop(err)) throw err;
+          console.error("[analyst] research plan failed; researching without it", err);
+          await logStep(analysisId, `Couldn't set the research questions; each area plans its own (${errorDetail(err).slice(0, 160)})`, "warn");
+        }
+      }
+      const inputFor = (area: Pass | "competitors"): ContentBlock[] => {
+        const block = plan ? planBlock(plan, area) : null;
+        return block ? [...input, { type: "text" as const, text: block }] : input;
+      };
       const footprint = footprintOf(registry, stage);
       if (concerns) await logStep(analysisId, "Research is aimed at the firm's mandate, screening bar and investment principles", "info");
       if (footprint && passBudget("company", footprint).search < passBudget("company", null).search) {
         await logStep(analysisId, "Little public record found for the company (no registered trials or papers); the company-history search is kept short", "info");
       }
       const run = (k: Pass): Promise<string | null> =>
-        k === "science" ? researchBrief(companyName, input)
+        k === "science" ? researchBrief(companyName, inputFor("science"))
         : diligenceResearch(
             `research: ${k === "ip" ? "patents" : k}`,
             k === "founders" ? FOUNDER_RESEARCH_PROMPT : k === "ip" ? IP_RESEARCH_PROMPT : k === "company" ? COMPANY_RESEARCH_PROMPT : MARKET_RESEARCH_PROMPT,
             companyName,
-            input,
+            inputFor(k),
             k,
             passBudget(k, footprint),
           );
@@ -1350,7 +1453,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
         !sweepDone
           ? soft(
               "competitor",
-              competitorSweep(companyName, input),
+              competitorSweep(companyName, inputFor("competitors")),
               (r) => {
                 const names = r.sweep.competitors.map((c) => c.name);
                 return names.length ? `Found ${plural(names.length, "competitor")}: ${listNames(names, 5)}` : "Competitor search finished; no direct competitors could be confirmed";
@@ -1387,11 +1490,6 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
     let webSources = [research, competitorNotes].filter(Boolean).join("\n\n") || null;
 
     await setProgress(analysisId, prior.length ? "Writing the memo with the new information" : "Writing the memo", "writing");
-    const firmContext = await buildFirmContext({
-      excludeDealId: deal.id,
-      focus: { sector: probe.sector, modality: probe.modality, indication: probe.indication, tags: probe.tags },
-      query: dossier?.slice(0, 8000) ?? null,
-    });
     const underwriteArgs = {
       companyName,
       docs: blocks,
@@ -1409,11 +1507,11 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       // correction and a second assessment read them at a fraction of the price. Only worth it
       // when the fact-check runs at the memo's effort (otherwise it cannot share the cache).
       cache: { docs: env.analysisEffort === FACT_CHECK_EFFORT },
+      plan,
     };
     if (analysis.instructions) await logStep(analysisId, `Following the team's instructions: "${analysis.instructions.slice(0, 280)}${analysis.instructions.length > 280 ? "…" : ""}"`, "info");
     await logStep(analysisId, prior.length ? "Writing the updated memo with the new information" : "Writing the memo: science, team, IP, market, financials and fit with Genesys", "start");
-    // A draft written before an interruption, for the same documents and note, is reused.
-    const docsKey = docsKeyFor(deal.documents.map((d) => d.id), [analysis.analystContext, analysis.instructions].filter(Boolean).join("\n") || null);
+    // A draft written before an interruption, for the same documents and note, is reused (docsKey, above).
     // The saved work (draft, then its fact-check) comes from one interrupted run, so they belong together.
     const draftSource = [own, ...usable.filter((a) => a.status !== "COMPLETE").map((a) => (a.checkpoint ?? {}) as Checkpoint)].find((c) => c.draft?.docsKey === docsKey);
     const savedDraft = draftSource?.draft;
@@ -1576,6 +1674,8 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
     // A fact-check (and correction) finished before an interruption, for the same draft, is reused.
     const savedChecked = draftSource?.checked?.docsKey === docsKey ? draftSource.checked : undefined;
     let checked: { memo: Memo; report: VerificationReport };
+    // What the first check found (before any correction), for deciding on a second assessment.
+    let firstIssues: Issue[] = savedChecked?.report.issues ?? [];
     if (savedChecked?.final) {
       checked = { memo: savedChecked.memo, report: savedChecked.report };
       await logStep(analysisId, "Re-using the fact-checked memo finished before the interruption", "info");
@@ -1586,6 +1686,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       } else {
         checked = await check(memo, 0);
       }
+      firstIssues = checked.report.issues;
       const serious = checked.report.issues.filter((i) => i.severity !== "LOW");
       const needsFix = checked.report.status === "FAILED" && serious.length > 0;
       if (!savedChecked) await saveCheckpoint(analysisId, { checked: { ...checked, docsKey, final: !needsFix } });
@@ -1608,8 +1709,14 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
         if (savedFix) await logStep(analysisId, "Re-using the corrected memo written before the interruption", "info");
         const revised = savedFix
           ? { memo: savedFix.memo, model: savedFix.model, usage: { input_tokens: 0, output_tokens: 0 } as Anthropic.Beta.BetaUsage }
-          : await writeMemo({ corrections: correctionsBlock(serious, checked.memo), onSection: fixSections }, "memo-correction");
+          : await withFallbacks(analysisId, "memo-correction", [
+              { label: "as usual", run: () => correctMemo({ ...underwriteArgs, onSection: fixSections }, checked.memo, serious) },
+              { label: "with the documents as plain text", run: () => correctMemo({ ...underwriteArgs, onSection: fixSections, docs: textDocs }, checked.memo, serious) },
+            ]);
         await fixSections.end();
+        if (!savedFix && "changed" in revised) {
+          await logStep(analysisId, `Corrected ${plural(revised.changed.length, "section")} (${revised.changed.map((k) => MEMO_SECTION_LABEL[k] ?? k).join(", ")}); the rest of the memo is kept as checked`, "info");
+        }
         if (!savedFix) await saveCheckpoint(analysisId, { corrected: { docsKey, memo: revised.memo, model: revised.model } });
         usage.input_tokens += revised.usage.input_tokens;
         usage.output_tokens += revised.usage.output_tokens;
@@ -1627,14 +1734,15 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
     memo = { ...checked.memo, meme: checked.memo.meme ?? draft.memo.meme };
     const report = checked.report;
 
-    // ── Second opinion: on a close call, an independent assessment that has not seen the memo.
+    // ── Second opinion: when the call is close or rests on weak or contested evidence, an
+    // independent assessment that has not seen the memo.
     const savedSecond = draftSource?.secondOpinion?.docsKey === docsKey ? draftSource.secondOpinion : undefined;
     let secondOpinion: SecondOpinionRecord | null = savedSecond?.record ?? null;
-    const closeCall = borderline(memo);
+    const closeCall = secondViewReason(memo, { firstIssues, report });
     if (!savedSecond && closeCall) {
-      await setProgress(analysisId, "Getting an independent second assessment of a close call", "checking");
+      await setProgress(analysisId, "Getting an independent second assessment", "checking");
       const tSo = Date.now();
-      await logStep(analysisId, `The call is close (${closeCall}); getting an independent second assessment that has not seen the memo`, "start");
+      await logStep(analysisId, `A second assessment is needed (${closeCall}); getting one that has not seen the memo`, "start");
       try {
         const base = memoCallArgs(underwriteArgs);
         const last = base.content[base.content.length - 1] as { type: "text"; text: string };
@@ -1739,7 +1847,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
         ? [{
             area: "Decision",
             gap: `Two independent assessments disagree: the memo ${RECOMMENDATION_TEXT[memo.recommendation]} (score ${memo.overallScore}); a second assessment ${RECOMMENDATION_TEXT[secondOpinion.recommendation]} (score ${secondOpinion.overallScore}).`,
-            whyItIsAGap: `The call is close (${secondOpinion.reason}). The second assessment turns on: ${secondOpinion.decisiveFactors.slice(0, 3).join(" ")}`,
+            whyItIsAGap: `The call needed a second view (${secondOpinion.reason}). The second assessment turns on: ${secondOpinion.decisiveFactors.slice(0, 3).join(" ")}`,
             howToClose: `Weigh both views before deciding. What would change the second assessment: ${secondOpinion.whatWouldChangeIt}`,
             whoCanClose: "GENESYS_TEAM" as const,
             priority: "CRITICAL" as const,

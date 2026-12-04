@@ -1,5 +1,6 @@
 import "server-only";
-import type { Memo, SecondOpinion } from "./schema";
+import { scoreBasis, type Memo, type SecondOpinion } from "./schema";
+import type { Issue } from "./verify";
 
 /**
  * A second, independent assessment for borderline deals.
@@ -8,6 +9,12 @@ import type { Memo, SecondOpinion } from "./schema";
  * decision boundary, a second Opus assessment reads the same materials and research
  * without seeing the memo and gives its own call. When the two disagree, the partners
  * see both views and what each turns on, instead of one confident-looking answer.
+ *
+ * Close scores are not the only sign a call may be wrong. It is also run when a decisive
+ * score (Science or Strategic Fit) rests on thin evidence or is stated with more confidence
+ * than its evidence allows, when a claim behind a score was contradicted by follow-up
+ * research or its quote was not on the cited page, and when serious points remain after
+ * the correction or the fact-checker found the recommendation does not follow.
  */
 
 const SCORE_EDGES = [40, 60, 75];
@@ -23,6 +30,37 @@ export function borderline(memo: Memo): string | null {
   }
   if (memo.conviction === "LOW") reasons.push("conviction is low");
   if (memo.recommendation === "PENDING_INFO") reasons.push("the call depends on information still to come");
+  return reasons.length ? reasons.join("; ") : null;
+}
+
+const DECISIVE = new Set(["Science & Technology", "Genesys Strategic Fit"]);
+
+/**
+ * Why a second view is needed, or null. `firstIssues` are the points the first fact-check
+ * found (including follow-up contradictions and quotes missing from their pages), before
+ * any correction; `report` is the final check.
+ */
+export function secondViewReason(memo: Memo, ctx: { firstIssues?: Issue[]; report?: { status: string; decisionSupported: boolean; issues: Issue[] } } = {}): string | null {
+  const reasons: string[] = [];
+  const close = borderline(memo);
+  if (close) reasons.push(close);
+  for (const b of scoreBasis(memo)) {
+    if (!DECISIVE.has(b.dimension)) continue;
+    if (b.strength === "thin" && b.confidence !== "LOW") reasons.push(`${b.dimension} (${b.score}/10) rests on thin evidence`);
+    else if (b.overconfident) reasons.push(`${b.dimension} (${b.score}/10) is stated with more confidence than its evidence supports`);
+  }
+  const behindScore = new Set((memo.scorecard ?? []).flatMap((s) => (s.evidenceIds ?? []).map((x) => x.replace(/[[\]\s]/g, "").toUpperCase())));
+  const onScore = (i: Issue) => {
+    const id = /evidence\s+(E\d+)/i.exec(i.location)?.[1]?.toUpperCase();
+    return !!id && behindScore.has(id);
+  };
+  const first = ctx.firstIssues ?? [];
+  const contradicted = first.filter((i) => i.problem === "CONTRADICTED" && i.severity === "HIGH").length;
+  if (contradicted) reasons.push(`follow-up research contradicted ${contradicted === 1 ? "a claim" : `${contradicted} claims`} the draft relied on`);
+  const missing = first.filter((i) => i.problem === "MISQUOTED" && i.severity === "HIGH" && onScore(i)).length;
+  if (missing) reasons.push(`${missing === 1 ? "a quote" : `${missing} quotes`} behind a score ${missing === 1 ? "was" : "were"} not on the cited page`);
+  if (ctx.report?.status === "FAILED") reasons.push("serious points remain after the correction");
+  if (ctx.report && !ctx.report.decisionSupported) reasons.push("the fact-checker found the recommendation does not clearly follow from the verified evidence");
   return reasons.length ? reasons.join("; ") : null;
 }
 

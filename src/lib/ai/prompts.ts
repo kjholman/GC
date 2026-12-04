@@ -739,15 +739,28 @@ ${sweepJson}
 
 export const SECOND_OPINION_PROMPT = `
 ## Independent second assessment
-Ignore the request above to write a memo. Another analyst has already written one, which you will not see, and the call on this deal is close. Give your own independent assessment instead.
+Ignore the request above to write a memo. Another analyst has already written one, which you will not see, and the call needs a second view (it is close, or rests on thin or contested evidence). Give your own independent assessment instead.
 - Read the materials and the research yourself and apply the decision rules and scoring rubric in your instructions exactly.
 - Do not try to guess or match what the other analyst concluded. Your value is an independent view.
-- Return your recommendation, overall score, Science & Technology and Genesys Strategic Fit scores, conviction, the 3 to 5 facts or judgements your call turns on (each with its source), and what evidence would change your call.
+- Work out the 3 to 5 facts or judgements your call turns on (each with its source) first, then score Science & Technology and Genesys Strategic Fit, then the overall score, and only then make your recommendation and give your conviction and what evidence would change your call.
+`.trim();
+
+/**
+ * The research plan: the main model reads the full materials (the same request prefix as the
+ * memo, so it is cached for the memo) and sets the questions the research must settle.
+ */
+export const RESEARCH_PLAN_PROMPT = `
+## Research plan
+Ignore the request above to write a memo. Web research on this deal is about to start, run by researchers who see only a short dossier, not these materials. You have read everything. Set the questions they must settle.
+- Read all the materials closely first: the data, the claims, what is shown and what is only asserted, what is missing.
+- Write the 6 to 12 questions whose answers would most change the investment call, most decisive first. Prefer specific, checkable questions ("Has the Phase 1 in X been registered, and what is its primary endpoint?") over general ones ("Is the science good?"). Include claims in the materials that must be checked against independent sources.
+- For each, say why it matters to the call, which research area should answer it, and what source or finding would settle it.
+- Write each question about the company, its science, people, patents, market or competitors only. Never mention Genesys, the firm, its cheque size, ownership target, reserves, return hurdle or any internal criterion or score: the questions go to outside searches.
 `.trim();
 
 /** How every research pass works: from the questions that matter to the primary sources, read in full. */
 export const RESEARCH_METHOD = `## How to research
-1. Plan. Before searching, write down the specific questions an investment committee would need answered within your scope for this company, using the dossier: what must be true for this to be a good investment, and what would kill it.
+1. Plan. Before searching, write down the specific questions an investment committee would need answered within your scope for this company, using the dossier: what must be true for this to be a good investment, and what would kill it. If you were given decisive questions for your area from the analyst who read the full materials, start with those and answer each one explicitly, then add your own.
 2. Read, do not skim. Search results and snippets are leads, not evidence. For anything that matters, open the primary source with web_fetch (the paper, the trial record, the patent, the filing, the regulator's page) and read it closely enough to judge it: methods, sample size, endpoints, dates, who funded it, what it actually claims.
 3. Follow leads. When a source names a trial, paper, patent, partner, person or competitor that bears on the case, look it up.
 4. Cross-check. Note where sources disagree and which is more reliable. Do not rest a decisive point on one source when a second can be found.

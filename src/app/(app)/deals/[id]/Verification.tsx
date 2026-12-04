@@ -169,7 +169,7 @@ export function SecondOpinionCard({ memo, second }: { memo: Memo; second: Second
         </span>
       </div>
       <p className="mt-2 text-[13px] leading-relaxed text-ink-soft">
-        Run because this was a close call: {second.reason}. A separate assessment was made from the same materials and research without seeing the memo.
+        Run because {second.reason}. A separate assessment was made from the same materials and research without seeing the memo.
       </p>
       {second.decisiveFactors.length > 0 && (
         <details className="mt-3">

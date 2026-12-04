@@ -347,9 +347,16 @@ export function summarise(
   };
 }
 
-export function correctionsBlock(issues: Issue[], draft?: Memo): string {
+export function correctionsBlock(issues: Issue[], draft?: Memo, opts: { patch?: boolean } = {}): string {
+  const how = !draft
+    ? "Rewrite the complete memo and fix every issue below."
+    : opts.patch
+      ? `It is reproduced below. Ignore the instruction above to write a complete memo: return a JSON object with only the top-level sections you change, each one complete (for example the whole \`scorecard\` array or the whole \`evidence\` array). Every section you leave out is kept exactly as it is, so leave out everything that needs no change.
+- Fix every issue listed, and also return every section that follows from a fix: if a score changes, return the scorecard, overallScore, and recommendation, conviction, passReasons, worthOurTime and the founder email if they change too.
+- If you remove or renumber an evidence entry, return the evidence array and every section that cites the ids involved. Keep the ids of entries you keep.`
+      : "It is reproduced below. Return the complete corrected memo: fix every issue listed, change whatever follows from those fixes (scores, confidence, red flags, reasons, the recommendation and the founder email), and keep everything else exactly as it is, including evidence ids. Text that passed the check should not be rewritten.";
   return `## Corrections required by the independent fact-checker
-Your previous draft of this memo failed verification. ${draft ? "It is reproduced below. Return the complete corrected memo: fix every issue listed, change whatever follows from those fixes (scores, confidence, red flags, reasons, the recommendation and the founder email), and keep everything else exactly as it is, including evidence ids. Text that passed the check should not be rewritten." : "Rewrite the complete memo and fix every issue below."}
+Your previous draft of this memo failed verification. ${how}
 - For an unsupported or fabricated claim, remove it, or restate it accurately with a correct source and an exact quote. You may also mark it NEEDS_VERIFICATION and turn it into an information request.
 - Do not introduce any new unsourced claims.
 - Re-check that the recommendation still follows from the verified evidence and the decision rules.

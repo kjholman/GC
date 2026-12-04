@@ -48,44 +48,18 @@ export const MemoSchema = z.object({
     founderContactEmail: z.string().describe("Empty string if not stated."),
   }),
 
-  recommendation: z.enum(RECOMMENDATIONS),
-  conviction: z.enum(["LOW", "MEDIUM", "HIGH"]),
-  overallScore: z.number().int().describe("0-100 composite attractiveness score."),
-
-  worthOurTime: z.object({
-    verdict: z.boolean(),
-    headline: z.string().describe("A single decisive sentence."),
-    rationale: z.string().describe("2-4 paragraphs: why or why not, written for a Managing Partner."),
-  }),
-
-  executiveSummary: z.string().describe("A tight IC-style summary, 250-400 words."),
-  investmentHighlights: z.array(z.string()),
-  keyRisks: z.array(
-    z.object({ risk: z.string(), severity: Severity, mitigation: z.string() }),
-  ),
-  redFlags: z.array(z.string()).describe("Deal-breakers or integrity concerns. Empty if none."),
-  passReasons: z
+  evidence: z
     .array(
       z.object({
-        reason: z.string().describe("The reason in a few words, e.g. 'No composition-of-matter IP'."),
-        explanation: z.string().describe("2-3 sentences with the specific evidence, citing [E#] tags."),
-        wouldChangeIf: z.string().describe("What new evidence or terms would change this, or 'Nothing realistic' if it is structural."),
+        id: z.string().describe("E1, E2, … referenced in the prose as [E1]."),
+        claim: z.string(),
+        sourceType: z.enum(EVIDENCE_SOURCES),
+        sourceRef: z.string().describe("Filename + page/slide, URL from the research brief, company name, or the evidence ids an inference rests on."),
+        quote: z.string().describe("Verbatim excerpt (5-40 words) copied exactly from the source, or null. Empty string if not stated."),
+        status: z.enum(EVIDENCE_STATUSES),
       }),
     )
-    .describe("Why Genesys should not pursue this deal, most decisive first. Required for REJECT. For PENDING_INFO, what currently stops an advance. Empty for ADVANCE_TO_DILIGENCE."),
-
-  scorecard: z.array(
-    z.object({
-      dimension: z.enum(SCORE_DIMENSIONS),
-      score: z.number().int().describe("1-10"),
-      assessment: z.string(),
-      evidence: z.string().describe("What in the materials supports this score, with slide/page refs where possible."),
-      confidence: z
-        .enum(["HIGH", "MEDIUM", "LOW"])
-        .describe("How sure you are of this score. HIGH: independent evidence, the score would not move with more diligence. MEDIUM: some independent evidence, could move one or two points. LOW: rests on the company's own claims or on missing information."),
-      evidenceIds: z.array(z.string()).describe("The evidence ledger ids this score rests on, e.g. [\"E3\", \"E7\"]. Empty if none."),
-    }),
-  ),
+    .describe("Ledger of every material claim in this memo, written first: gather the evidence from the sources, then write the analysis citing it as [E#]. Add entries if the analysis needs more."),
 
   science: z.object({
     mechanismOfAction: z.string(),
@@ -232,6 +206,51 @@ export const MemoSchema = z.object({
     syndicateView: z.string().describe("Likely co-investors and Genesys' role (lead / co-lead / follow)."),
   }),
 
+  scorecard: z.array(
+    z.object({
+      dimension: z.enum(SCORE_DIMENSIONS),
+      score: z.number().int().describe("1-10"),
+      assessment: z.string(),
+      evidence: z.string().describe("What in the materials supports this score, with slide/page refs where possible."),
+      confidence: z
+        .enum(["HIGH", "MEDIUM", "LOW"])
+        .describe("How sure you are of this score. HIGH: independent evidence, the score would not move with more diligence. MEDIUM: some independent evidence, could move one or two points. LOW: rests on the company's own claims or on missing information."),
+      evidenceIds: z.array(z.string()).describe("The evidence ledger ids this score rests on, e.g. [\"E3\", \"E7\"]. Empty if none."),
+    }),
+  ),
+
+  overallScore: z.number().int().describe("0-100 composite attractiveness score, set from the scorecard above (Science and Strategic Fit weigh most), within the decision bands."),
+
+  recommendation: z.enum(RECOMMENDATIONS).describe("Decided only now, from the analysis, scorecard and overall score above, by the decision rules."),
+
+  conviction: z.enum(["LOW", "MEDIUM", "HIGH"]),
+
+  worthOurTime: z.object({
+    verdict: z.boolean(),
+    headline: z.string().describe("A single decisive sentence."),
+    rationale: z.string().describe("2-4 paragraphs: why or why not, written for a Managing Partner."),
+  }),
+
+  passReasons: z
+    .array(
+      z.object({
+        reason: z.string().describe("The reason in a few words, e.g. 'No composition-of-matter IP'."),
+        explanation: z.string().describe("2-3 sentences with the specific evidence, citing [E#] tags."),
+        wouldChangeIf: z.string().describe("What new evidence or terms would change this, or 'Nothing realistic' if it is structural."),
+      }),
+    )
+    .describe("Why Genesys should not pursue this deal, most decisive first. Required for REJECT. For PENDING_INFO, what currently stops an advance. Empty for ADVANCE_TO_DILIGENCE."),
+
+  redFlags: z.array(z.string()).describe("Deal-breakers or integrity concerns. Empty if none."),
+
+  keyRisks: z.array(
+    z.object({ risk: z.string(), severity: Severity, mitigation: z.string() }),
+  ),
+
+  investmentHighlights: z.array(z.string()),
+
+  executiveSummary: z.string().describe("A tight IC-style summary, 250-400 words."),
+
   informationRequests: z.array(
     z.object({
       category: z.string(),
@@ -259,14 +278,6 @@ export const MemoSchema = z.object({
     .nullable()
     .describe("Only populated when recommendation is ADVANCE_TO_DILIGENCE; otherwise null."),
 
-  founderEmail: z.object({
-    subject: z.string(),
-    body: z.string().describe("Plain text, ready to paste. Signed with [Your name] placeholder. Empty string (and empty subject) when the recommendation is REJECT."),
-  }),
-
-  versionDelta: z.string().describe("For follow-up analyses: what the new information changed and why. Empty string on the first screen."),
-  analystCaveats: z.string().describe("What the analysis could not assess and any assumptions made."),
-
   gaps: z
     .array(
       z.object({
@@ -280,18 +291,14 @@ export const MemoSchema = z.object({
     )
     .describe("Everything material this analysis could not cover and that needs a person to follow up. Empty only if there is truly nothing."),
 
-  evidence: z
-    .array(
-      z.object({
-        id: z.string().describe("E1, E2, … referenced in the prose as [E1]."),
-        claim: z.string(),
-        sourceType: z.enum(EVIDENCE_SOURCES),
-        sourceRef: z.string().describe("Filename + page/slide, URL from the research brief, company name, or the evidence ids an inference rests on."),
-        quote: z.string().describe("Verbatim excerpt (5-40 words) copied exactly from the source, or null. Empty string if not stated."),
-        status: z.enum(EVIDENCE_STATUSES),
-      }),
-    )
-    .describe("Ledger of every material claim in this memo."),
+  founderEmail: z.object({
+    subject: z.string(),
+    body: z.string().describe("Plain text, ready to paste. Signed with [Your name] placeholder. Empty string (and empty subject) when the recommendation is REJECT."),
+  }),
+
+  versionDelta: z.string().describe("For follow-up analyses: what the new information changed and why. Empty string on the first screen."),
+
+  analystCaveats: z.string().describe("What the analysis could not assess and any assumptions made."),
 
   meme: z
     .object({
@@ -310,6 +317,19 @@ export const MemoSchema = z.object({
 });
 
 export type Memo = z.infer<typeof MemoSchema>;
+
+/** A correction: only the top-level sections that change, each complete. Merged into the draft in code. */
+export const MemoPatchSchema = MemoSchema.partial();
+export type MemoPatch = z.infer<typeof MemoPatchSchema>;
+
+/** The draft with the corrected sections put in place of the originals. */
+export function applyMemoPatch(draft: Memo, patch: MemoPatch): { memo: Memo; changed: string[] } {
+  const changed = (Object.keys(patch) as (keyof Memo)[]).filter((k) => patch[k] !== undefined && patch[k] !== null && k in MemoSchema.shape && JSON.stringify(patch[k]) !== JSON.stringify(draft[k]));
+  const merged = { ...draft };
+  for (const k of changed) (merged as Record<string, unknown>)[k] = patch[k];
+  // The patch was validated when it arrived; the draft keeps any fields added by later checks.
+  return { memo: normaliseMemo(merged), changed };
+}
 export type Recommendation = (typeof RECOMMENDATIONS)[number];
 
 /** Clamp and normalise model output that structured outputs can't constrain. */
@@ -479,14 +499,32 @@ export const CompetitorSweepSchema = z.object({
 });
 export type CompetitorSweep = z.infer<typeof CompetitorSweepSchema>;
 
+export const RESEARCH_AREAS = ["science", "founders", "ip", "market", "company", "competitors"] as const;
+
+/** The questions research must settle, set by the main model after reading the full materials. */
+export const ResearchPlanSchema = z.object({
+  questions: z
+    .array(
+      z.object({
+        question: z.string().describe("One specific, checkable question about the company, its science, people, patents, market or competitors."),
+        why: z.string().describe("One sentence: how the answer would change the investment call."),
+        area: z.enum(RESEARCH_AREAS).describe("science (science, data, clinical and regulatory), founders (team), ip (patents), market (market and epidemiology), company (the company's track record and the materials' claims), competitors."),
+        whatWouldSettleIt: z.string().describe("The source or finding that would settle it, e.g. a trial registry record, a granted claim, a published paper."),
+      }),
+    )
+    .describe("6 to 12 questions, most decisive first."),
+});
+export type ResearchPlan = z.infer<typeof ResearchPlanSchema>;
+
 /** An independent second assessment of a borderline deal, made without seeing the memo. */
+// Reasons first, then scores, then the call: the call follows from them.
 export const SecondOpinionSchema = z.object({
-  recommendation: z.enum(["REJECT", "PENDING_INFO", "ADVANCE_TO_DILIGENCE"]),
-  overallScore: z.number().int().describe("0-100, consistent with the decision bands"),
+  decisiveFactors: z.array(z.string()).describe("The 3 to 5 facts or judgements your call turns on, most important first, each one sentence with its source."),
   scienceScore: z.number().int().describe("Science & Technology, 1-10"),
   fitScore: z.number().int().describe("Genesys Strategic Fit, 1-10"),
+  overallScore: z.number().int().describe("0-100, consistent with the decision bands"),
+  recommendation: z.enum(["REJECT", "PENDING_INFO", "ADVANCE_TO_DILIGENCE"]),
   conviction: z.enum(["LOW", "MEDIUM", "HIGH"]),
-  decisiveFactors: z.array(z.string()).describe("The 3 to 5 facts or judgements your call turns on, most important first, each one sentence with its source."),
   whatWouldChangeIt: z.string().describe("One or two sentences: what evidence would change your call."),
 });
 export type SecondOpinion = z.infer<typeof SecondOpinionSchema>;

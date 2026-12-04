@@ -38,11 +38,14 @@ const DAY = 86_400_000;
 // Starting points before the firm has its own history (US$ and tokens, including thinking).
 // Starting figures until enough analyses have run; deep research reads more and runs a second round.
 const DEEP = process.env.RESEARCH_DEPTH !== "standard";
-const DEFAULTS = { researchPassUsd: DEEP ? 1.3 : 0.45, sweepUsd: DEEP ? 2.0 : 0.9, followUpUsd: DEEP ? 0.7 : 0.35, closeCallRate: 0.4, readingOut: 6_000, memoOut: 24_000, checkOut: 8_000, correctionRate: 0.35 };
+const DEFAULTS = { researchPassUsd: DEEP ? 1.3 : 0.45, sweepUsd: DEEP ? 2.0 : 0.9, followUpUsd: DEEP ? 0.7 : 0.35, closeCallRate: 0.5, readingOut: 6_000, memoOut: 24_000, checkOut: 8_000, correctionRate: 0.35 };
 // Prompt text sent alongside the documents: instructions, firm context, research, precedents.
 // "prefix" is the part shared by the memo and the later calls: instructions and firm context.
 const OVERHEAD = { reading: 4_000, memo: 55_000, check: 35_000, correction: 65_000, prefix: 25_000 };
 const MIN_SAMPLES = 5;
+const CORRECTION_SHARE = 0.35;
+// The research plan: a short task after the shared prefix, and its questions (with thinking).
+const PLAN = { input: 3_000, output: 5_000 };
 
 type DocLike = { mimeType: string; sizeBytes: number; extractedText: string | null; plainText: string | null; pageCount: number | null };
 
@@ -140,7 +143,7 @@ async function history() {
   };
 }
 
-type Checkpoint = { research?: Record<string, string>; sweep?: unknown; draft?: unknown; checked?: unknown; followUp?: unknown; secondOpinion?: unknown };
+type Checkpoint = { plan?: unknown; research?: Record<string, string>; sweep?: unknown; draft?: unknown; checked?: unknown; followUp?: unknown; secondOpinion?: unknown };
 
 /** Projected cost of running (or, for a paused run, finishing) this analysis. */
 export async function estimateAnalysisCost(analysisId: string): Promise<CostEstimate> {
@@ -170,6 +173,7 @@ export async function estimateAnalysisCost(analysisId: string): Promise<CostEsti
   // 2. Web research and competitor sweep: reused while under 30 days old (a re-run with "refresh" redoes them).
   const store = (a.deal.researchStore ?? {}) as { passes?: Record<string, { at: string }>; sweep?: { at: string } };
   const fresh = (at?: string) => !!at && !a.refreshResearch && Date.now() - new Date(at).getTime() < 30 * DAY && (!a.deal.freshStartAt || new Date(at) > a.deal.freshStartAt);
+  let planRuns = false;
   if (env.webResearchEnabled) {
     const todo = PASSES.filter((k) => !done.research?.[k] && !fresh(store.passes?.[k]?.at));
     const kept = PASSES.filter((k) => !todo.includes(k));
@@ -177,6 +181,7 @@ export async function estimateAnalysisCost(analysisId: string): Promise<CostEsti
     if (todo.length) lines.push({ label: `Web research (${todo.length} of 5 areas)`, usd: todo.length * h.researchPassUsd, note: "Includes about US$0.01 per web search" });
     if (done.sweep || fresh(store.sweep?.at)) reused.push("competitor sweep");
     else lines.push({ label: "Competitor sweep", usd: h.sweepUsd });
+    planRuns = !done.plan && (todo.length > 0 || !(done.sweep || fresh(store.sweep?.at)));
   }
 
   // 3. Memo, fact-check, and (sometimes) a corrected memo with a second check. The memo stores
@@ -185,10 +190,20 @@ export async function estimateAnalysisCost(analysisId: string): Promise<CostEsti
   const shared = env.analysisEffort === FACT_CHECK_EFFORT;
   const prefix = docs + OVERHEAD.prefix;
   const later = (input: number, output: number) => (shared ? priceCached("read", prefix, input, output) : price("main", prefix + input, output));
+  // The research plan reads the full materials first; it writes the cache the memo then reads.
+  if (planRuns) {
+    lines.push({
+      label: "Research plan",
+      usd: shared ? priceCached("write", prefix, PLAN.input, PLAN.output) : price("main", prefix + PLAN.input, PLAN.output),
+      note: "The decisive questions for the research, set from the full materials",
+    });
+  }
   if (done.draft) reused.push("draft memo");
+  else if (planRuns && shared) lines.push({ label: "Writing the memo", usd: later(OVERHEAD.memo - OVERHEAD.prefix, h.memoOut) });
   else lines.push({ label: "Writing the memo", usd: shared ? priceCached("write", prefix, OVERHEAD.memo - OVERHEAD.prefix, h.memoOut) : price("main", docs + OVERHEAD.memo, h.memoOut) });
-  // The correction is sent the checked draft (about the size of a memo) along with the documents.
-  const correction = later(OVERHEAD.correction - OVERHEAD.prefix + h.memoOut, h.memoOut) + later(OVERHEAD.check, h.checkOut);
+  // The correction is sent the checked draft (about the size of a memo) along with the documents,
+  // and returns only the sections it changes (about a third of a memo).
+  const correction = later(OVERHEAD.correction - OVERHEAD.prefix + h.memoOut, h.memoOut * CORRECTION_SHARE) + later(OVERHEAD.check, h.checkOut);
   if (!done.followUp && !done.checked && env.webResearchEnabled) {
     lines.push({ label: "Follow-up checks on the draft's open claims", usd: h.followUpUsd, note: "Up to 10 searches on the claims the draft relies on but could not confirm" });
   }
@@ -204,9 +219,9 @@ export async function estimateAnalysisCost(analysisId: string): Promise<CostEsti
   if (!done.secondOpinion) {
     const second = later(OVERHEAD.memo - OVERHEAD.prefix, 3_000);
     lines.push({
-      label: "Second assessment, if the call is close",
+      label: "Second assessment, if needed",
       usd: second * DEFAULTS.closeCallRate,
-      note: `An independent second view for borderline deals (about ${Math.round(DEFAULTS.closeCallRate * 100)}%); up to US$${second.toFixed(2)} when it runs`,
+      note: `An independent second view when the call is close or rests on thin or contested evidence (about ${Math.round(DEFAULTS.closeCallRate * 100)}% of deals); up to US$${second.toFixed(2)} when it runs`,
     });
   }
   lines.push({ label: "Website and logo lookup, small fixes", usd: 0.05 });
