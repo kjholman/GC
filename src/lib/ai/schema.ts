@@ -177,7 +177,7 @@ export const MemoSchema = z.object({
         exitValueUsdM: z.number().nullable(),
         yearsToExit: z.number().nullable(),
         grossMoic: z.number().nullable().describe("Multiple on Genesys' invested capital after expected dilution."),
-        probability: z.number().describe("0-1; the three scenarios should sum to ~1 (residual = loss)."),
+        probability: z.number().describe("0-1; the three scenarios may sum to less than 1 (the remainder is total loss)."),
         rationale: z.string(),
       }),
     ),
@@ -389,7 +389,8 @@ export function scoreBasis(memo: Pick<Memo, "scorecard" | "evidence">): ScoreBas
     // Older memos have no evidenceIds: fall back to [E#] tags in the score's own text.
     const tagged = ids.length ? ids : [...new Set([...`${s.assessment} ${s.evidence}`.matchAll(/\[?(E\d+)\]?/g)].map((m) => m[1].toUpperCase()))];
     const entries = tagged.map((id) => ledger.get(id)).filter((e): e is NonNullable<typeof e> => !!e);
-    const independent = entries.filter((e) => e.status === "VERIFIED_IN_SOURCE" && e.sourceType !== "ANALYST_INFERENCE").length;
+    // Independent: verified in a source other than the company's own materials or the analyst's inference.
+    const independent = entries.filter((e) => e.status === "VERIFIED_IN_SOURCE" && e.sourceType !== "ANALYST_INFERENCE" && e.sourceType !== "DECK_OR_MATERIALS").length;
     const strength: EvidenceStrength = independent >= 2 ? "strong" : independent === 1 || entries.length >= 3 ? "moderate" : "thin";
     const confidence = (s as { confidence?: "HIGH" | "MEDIUM" | "LOW" }).confidence ?? null;
     return {

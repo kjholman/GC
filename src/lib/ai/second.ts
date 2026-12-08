@@ -74,7 +74,10 @@ export type SecondOpinionRecord = SecondOpinion & {
 const RANK = { REJECT: 0, PENDING_INFO: 1, ADVANCE_TO_DILIGENCE: 2 } as const;
 
 /** The second view compared with the memo: it agrees unless the call differs or the score is 12+ points apart. */
-export function compareOpinion(memo: Memo, second: SecondOpinion, reason: string): SecondOpinionRecord {
+export function compareOpinion(memo: Memo, raw: SecondOpinion, reason: string): SecondOpinionRecord {
+  // Kept within the scales, like the memo's own scores.
+  const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.round(n)));
+  const second = { ...raw, overallScore: clamp(raw.overallScore, 0, 100), scienceScore: clamp(raw.scienceScore, 1, 10), fitScore: clamp(raw.fitScore, 1, 10) };
   const scoreGap = Math.abs(second.overallScore - memo.overallScore);
   return { ...second, reason, agrees: second.recommendation === memo.recommendation && scoreGap < 12, scoreGap, at: new Date().toISOString() };
 }

@@ -70,7 +70,7 @@ export const FollowUpSchema = z.object({
   checks: z.array(
     z.object({
       evidenceId: z.string().describe("The claim id, e.g. E7"),
-      verdict: z.string().describe("One of: CONFIRMED, CONTRADICTED, NOT_FOUND, NOT_PUBLIC"),
+      verdict: z.enum(["CONFIRMED", "CONTRADICTED", "NOT_FOUND", "NOT_PUBLIC"]),
       finding: z.string().describe("One sentence: what the source shows."),
       url: z.string().describe("The source URL, or an empty string."),
       quote: z.string().describe("Verbatim quote from the source, or an empty string."),
@@ -80,6 +80,24 @@ export const FollowUpSchema = z.object({
 export type FollowUpCheck = { evidenceId: string; verdict: "CONFIRMED" | "CONTRADICTED" | "NOT_FOUND" | "NOT_PUBLIC"; finding: string; url: string; quote: string };
 
 const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+
+/** Press-release wires: they carry the company's own words, so they cannot confirm its claims. */
+const WIRES = ["businesswire.com", "prnewswire.com", "globenewswire.com", "newswire.ca", "accesswire.com", "einpresswire.com", "cision.com", "newsfilecorp.com", "prweb.com"];
+
+/** How far apart (in characters of the notes) a URL and its quote may be and still be read as one source's. */
+const PAIRING_WINDOW = 2500;
+
+/** Whether the quote appears in the notes near the URL, so the two belong to the same source. */
+function pairedInNotes(notes: string, url: string, quote: string): boolean {
+  const q = norm(quote);
+  let at = notes.indexOf(url);
+  while (at >= 0) {
+    const near = norm(notes.slice(Math.max(0, at - PAIRING_WINDOW), at + url.length + PAIRING_WINDOW));
+    if (near.includes(q)) return true;
+    at = notes.indexOf(url, at + url.length);
+  }
+  return false;
+}
 
 /**
  * Keeps only results the notes actually support: a known claim id, a URL that appears in
@@ -94,14 +112,17 @@ export function validateChecks(raw: z.infer<typeof FollowUpSchema>, claims: Open
     const id = c.evidenceId.trim().toUpperCase();
     if (!ids.has(id) || seen.has(id)) return [];
     seen.add(id);
-    let verdict = (["CONFIRMED", "CONTRADICTED", "NOT_FOUND", "NOT_PUBLIC"].find((v) => c.verdict.toUpperCase().includes(v)) ?? "NOT_FOUND") as FollowUpCheck["verdict"];
+    let verdict: FollowUpCheck["verdict"] = c.verdict;
     const url = c.url.trim().replace(/[.,;)]+$/, "");
     const quote = c.quote.trim();
     if (verdict === "CONFIRMED" || verdict === "CONTRADICTED") {
-      const sourced = !!url && notes.includes(url) && quote.split(/\s+/).length >= 4 && text.includes(norm(quote));
-      // The company's own site can state its claims but never confirm them.
+      // The URL and the quote must appear together in the notes, so a quote from one page is
+      // never credited to another.
+      const sourced = !!url && quote.split(/\s+/).length >= 4 && text.includes(norm(quote)) && pairedInNotes(notes, url, quote);
+      // The company's own site, and wires carrying its press releases, can state its claims but never confirm them.
       const host = hostOf(url) ?? "";
-      const independent = !!host && !(companyDomain && (host === companyDomain || host.endsWith(`.${companyDomain}`)));
+      const within = (d: string) => host === d || host.endsWith(`.${d}`);
+      const independent = !!host && !(companyDomain && within(companyDomain.replace(/^www\./, ""))) && !WIRES.some(within);
       if (!sourced || (verdict === "CONFIRMED" && !independent)) verdict = "NOT_FOUND";
     }
     return [{ evidenceId: id, verdict, finding: c.finding.trim(), url, quote }];

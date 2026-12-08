@@ -23,7 +23,7 @@ import { RETRIEVAL_VERSION } from "../training/retrieval";
  * - configKey: the prompt version plus the models, effort, web research and
  *   retrieval settings. An accuracy test validates one configKey.
  */
-export const PROMPT_TEMPLATE_REVISION = 11; // 11: verdict last, research plan, targeted corrections, wider second-assessment triggers
+export const PROMPT_TEMPLATE_REVISION = 12; // 12: verbatim research quotes, fact-check sees the team brief, decision-rule checks, correction follow-through
 
 const hash = (s: string, n = 10) => createHash("sha256").update(s).digest("hex").slice(0, n);
 

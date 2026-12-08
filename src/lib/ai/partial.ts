@@ -83,6 +83,8 @@ export function partialRecorder(step: string, initial = "") {
       .catch((err) => console.error("[partial] could not save progress", err));
   };
   return {
+    /** Everything written so far, including the text this request continued from. */
+    text: () => text,
     add(delta: string) {
       text += delta;
       if (Date.now() - lastSave >= SAVE_EVERY_MS) {

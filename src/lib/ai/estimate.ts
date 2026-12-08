@@ -1,5 +1,4 @@
 import "server-only";
-import { FACT_CHECK_EFFORT } from "./verify";
 import { db } from "../db";
 import { env } from "../env";
 import { costOf } from "./usage";
@@ -154,7 +153,7 @@ export async function estimateAnalysisCost(analysisId: string): Promise<CostEsti
       deal: {
         select: {
           dossierDocsKey: true, researchStore: true, freshStartAt: true,
-          documents: { select: { id: true, mimeType: true, sizeBytes: true, extractedText: true, plainText: true, pageCount: true }, orderBy: [{ round: "asc" }, { createdAt: "asc" }] },
+          documents: { select: { id: true, mimeType: true, sizeBytes: true, extractedText: true, plainText: true, pageCount: true, createdAt: true }, orderBy: [{ round: "asc" }, { createdAt: "asc" }] },
         },
       },
     },
@@ -171,11 +170,14 @@ export async function estimateAnalysisCost(analysisId: string): Promise<CostEsti
   else lines.push({ label: "Reading the materials", usd: price("fast", docs + OVERHEAD.reading, h.readingOut) });
 
   // 2. Web research and competitor sweep: reused while under 30 days old (a re-run with "refresh" redoes them).
+  // The science and company areas check the materials' claims, so they are redone after new files arrive.
   const store = (a.deal.researchStore ?? {}) as { passes?: Record<string, { at: string }>; sweep?: { at: string } };
   const fresh = (at?: string) => !!at && !a.refreshResearch && Date.now() - new Date(at).getTime() < 30 * DAY && (!a.deal.freshStartAt || new Date(at) > a.deal.freshStartAt);
   let planRuns = false;
   if (env.webResearchEnabled) {
-    const todo = PASSES.filter((k) => !done.research?.[k] && !fresh(store.passes?.[k]?.at));
+    const newestFile = Math.max(0, ...a.deal.documents.map((d) => d.createdAt.getTime()));
+    const covers = (k: string, at?: string) => (k !== "science" && k !== "company") || (!!at && new Date(at).getTime() >= newestFile);
+    const todo = PASSES.filter((k) => !done.research?.[k] && !(fresh(store.passes?.[k]?.at) && covers(k, store.passes?.[k]?.at)));
     const kept = PASSES.filter((k) => !todo.includes(k));
     if (kept.length) reused.push(`web research (${kept.map((k) => PASS_LABEL[k]).join(", ")})`);
     if (todo.length) lines.push({ label: `Web research (${todo.length} of 5 areas)`, usd: todo.length * h.researchPassUsd, note: "Includes about US$0.01 per web search" });
@@ -184,10 +186,10 @@ export async function estimateAnalysisCost(analysisId: string): Promise<CostEsti
     planRuns = !done.plan && (todo.length > 0 || !(done.sweep || fresh(store.sweep?.at)));
   }
 
-  // 3. Memo, fact-check, and (sometimes) a corrected memo with a second check. The memo stores
-  // the instructions, firm context and documents in the one-hour cache; the later calls read
-  // them from it (when the fact-check runs at the memo's effort, as by default).
-  const shared = env.analysisEffort === FACT_CHECK_EFFORT;
+  // 3. Memo, fact-check, and (sometimes) a corrected memo with a second check. The plan (or the
+  // memo) stores the instructions, firm context and documents in the one-hour cache; every later
+  // call reads them from it, since all run at the memo's effort.
+  const shared = true;
   const prefix = docs + OVERHEAD.prefix;
   const later = (input: number, output: number) => (shared ? priceCached("read", prefix, input, output) : price("main", prefix + input, output));
   // The research plan reads the full materials first; it writes the cache the memo then reads.
@@ -217,7 +219,8 @@ export async function estimateAnalysisCost(analysisId: string): Promise<CostEsti
     });
   }
   if (!done.secondOpinion) {
-    const second = later(OVERHEAD.memo - OVERHEAD.prefix, 3_000);
+    // Its answer is short, but it reasons at the memo's effort first.
+    const second = later(OVERHEAD.memo - OVERHEAD.prefix, 9_000);
     lines.push({
       label: "Second assessment, if needed",
       usd: second * DEFAULTS.closeCallRate,

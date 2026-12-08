@@ -552,10 +552,10 @@ Prepare a science and regulatory research brief for the Genesys Capital investme
 Cover each of the following concisely, with source URLs inline:
 1. **Target and mechanism:** strength of human-genetic or clinical validation; the key literature, including negative results and retractions.
 2. **Regulatory precedent:** relevant approvals, designations, predicate devices, FDA guidance and Health Canada decisions.
-3. **Comparable licensing transactions:** upfront payments, milestones and royalties for similar assets, with dates.
+3. **Comparable licensing transactions:** upfront payments, milestones and royalties for similar assets, with dates (deals made by direct competitors are covered by the competitor research).
 4. **Contradictions:** anything in the literature that contradicts or qualifies a claim in the deck. Quote the claim.
 
-Stay under 1,000 words. If you cannot find something, say so. Do not speculate beyond your sources.
+If you cannot find something, say so. Do not speculate beyond your sources. Length: see "How to research" below.
 `.trim();
 
 export const FOUNDER_RESEARCH_PROMPT = `
@@ -566,7 +566,7 @@ Research the founders, executives, board members and key advisors of the company
 For each person, find:
 1. **Career and education:** current and past roles, with dates; degrees and institutions. Confirm whether these match the deck.
 2. **Prior ventures:** companies founded or led, and their outcomes (acquired, failed, still operating), with any amounts.
-3. **Scientific or technical record:** relevant publications, patents as inventor, clinical programmes led, and products brought to approval or market.
+3. **Scientific or technical record:** relevant publications, clinical programmes led, and products brought to approval or market (their patents are searched by the IP research).
 4. **Commitment:** whether they still hold an academic or other full-time post.
 5. **Issues:** litigation, regulatory sanctions, research-misconduct findings, retractions, or failed companies not mentioned in the deck. Report these factually, with sources.
 6. **Discrepancies:** any difference between the deck's description of a person and the public record.
@@ -576,7 +576,7 @@ For each person, find:
 - If you cannot find someone, or cannot confirm a claim, say so explicitly. Never infer someone's background.
 - Be careful with common names: confirm identity through institution, field or company before attributing anything.
 
-Keep it to about 1,200 words.
+Length: see "How to research" below.
 `.trim();
 
 export const COMPANY_RESEARCH_PROMPT = `
@@ -596,7 +596,7 @@ Finish with **Deck claims checked:** a list of the deck's most important factual
 - Cite a source URL for every fact. Never infer or fill gaps; say plainly when you find nothing.
 - Be careful with similar company names: confirm identity through location, people or technology before attributing anything.
 
-Keep it to about 1,200 words.
+Length: see "How to research" below.
 `.trim();
 
 export const IP_RESEARCH_PROMPT = `
@@ -617,7 +617,7 @@ Research the intellectual property position of the company in the materials prov
 - Copy patent numbers exactly as published, with a source URL for each.
 - If no patents can be found, say so plainly. Never invent or guess a patent number.
 
-Keep it to about 1,000 words.
+Length: see "How to research" below.
 `.trim();
 
 export const MARKET_RESEARCH_PROMPT = `
@@ -627,7 +627,7 @@ Research the market for the lead product in the materials provided (deck or comp
 2. **Standard of care:** the current treatment paradigm or clinical workflow, relevant guidelines, and where the product would sit.
 3. **Pricing analogues:** list prices (e.g. U.S. WAC), reimbursement rates and Canadian prices for comparable products. For devices and diagnostics, CPT/HCPCS codes and Medicare payment rates.
 4. **Reimbursement path:** U.S. coverage requirements; Canada's Drug Agency and pCPA outcomes for analogues.
-5. **Adoption barriers and catalysts:** physician behaviour, capital costs, guideline changes, upcoming patent expiries, policy changes.
+5. **Adoption barriers and catalysts:** physician behaviour, capital costs, guideline changes, upcoming patent expiries of competing products, policy changes.
 6. **Market-size claims:** any third-party market-size estimates, labelled with their source and treated sceptically.
 
 **Rules:**
@@ -635,7 +635,7 @@ Research the market for the lead product in the materials provided (deck or comp
 - Give the year and geography for each figure.
 - Prefer primary and peer-reviewed sources over market-research press releases.
 
-Keep it to about 1,200 words.
+Length: see "How to research" below.
 `.trim();
 
 export const FINGERPRINT_PROMPT = `
@@ -648,7 +648,7 @@ Classify the life-science opportunity in the attached materials so it can be mat
 - **stage:** development stage.
 - **tags:** 5-12 lowercase keywords covering target, mechanism, therapeutic area, technology, business model and geography, e.g. "nlrp3", "inflammation", "cardiometabolic", "oral", "university-spinout", "ontario".
 - **digest:** a 120-200 word factual summary of what the company is and what it claims, with any key numbers.
-- **researchDossier:** 600-1,500 words (longer only when the materials hold that much checkable detail) that let a researcher who never sees the deck investigate the company. Copy facts exactly as the materials state them, under these headings: Company (legal name, website, location, founding year); Product and science (lead asset, target or mechanism, modality, indication, development stage); Key data and claims (numbers as stated, with page references); People (every founder, executive, board member and advisor named, with role and stated background); Intellectual property (every patent or application number, title and owner as given); Market claims (market size figures and sources the deck cites); Competitors named in the materials; Financing (round sought, amount, prior investors). Write "not stated" where the materials are silent. Never add facts that are not in the materials.
+- **researchDossier:** 600 to 3,000 words (as long as the materials need: list every person, patent and data claim they give, even when there are many) that let a researcher who never sees the deck investigate the company. Copy facts exactly as the materials state them, under these headings: Company (legal name, website, location, founding year); Product and science (lead asset, target or mechanism, modality, indication, development stage); Key data and claims (numbers as stated, with page references); People (every founder, executive, board member and advisor named, with role and stated background); Intellectual property (every patent or application number, title and owner as given); Market claims (market size figures and sources the deck cites); Competitors named in the materials; Financing (round sought, amount, prior investors). Write "not stated" where the materials are silent. Never add facts that are not in the materials.
 `.trim();
 
 export const INTERPRET_FEEDBACK_PROMPT = `
@@ -708,7 +708,7 @@ Include private start-ups, public companies, big-pharma or big-medtech programme
 - Report figures exactly as sourced, with currency.
 - If funding or an outcome cannot be found, say "not found"; never estimate.
 - Aim for the 6 to 15 most relevant companies, prioritising direct competitors.
-- Keep it to roughly 2,000 words of dense notes.
+- Dense notes, findings only: up to about 3,000 words.
 `.trim();
 
 export const COMPETITOR_EXTRACT_PROMPT = `
@@ -764,7 +764,9 @@ export const RESEARCH_METHOD = `## How to research
 2. Read, do not skim. Search results and snippets are leads, not evidence. For anything that matters, open the primary source with web_fetch (the paper, the trial record, the patent, the filing, the regulator's page) and read it closely enough to judge it: methods, sample size, endpoints, dates, who funded it, what it actually claims.
 3. Follow leads. When a source names a trial, paper, patent, partner, person or competitor that bears on the case, look it up.
 4. Cross-check. Note where sources disagree and which is more reliable. Do not rest a decisive point on one source when a second can be found.
-5. Close. End with the questions you could not answer and why (paywalled, not public, nothing found).`;
+5. Quote. For every decisive fact, give the source URL and a short verbatim quote (5 to 40 words, in quotation marks, copied exactly from the page, including its punctuation), so it can be checked against the page later. Never put your own words in quotation marks.
+6. Close. End with the questions you could not answer and why (paywalled, not public, nothing found).
+7. Length. Write findings, not narration: no "let me search" or "now I will". Use as much space as the findings need, up to about 2,500 words, plus up to about 150 words for each decisive question you were given.`;
 
 /** The second round in each area, in the same conversation so everything read so far stays in view. */
 export const RESEARCH_GAP_PROMPT = `Now review your notes against the questions you set out and your scope. For every question that is still unanswered, rests on a single source, rests on a search snippet you did not read, or rests only on the company's own word, research it further now: new searches, and the full sources. Write only what is new, with sources as before, under the heading "### Further research", then restate the questions that remain open and why. If nothing important is open, say so in one line and stop.`;

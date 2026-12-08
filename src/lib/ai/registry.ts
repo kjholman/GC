@@ -133,25 +133,29 @@ export async function registryLookup(d: RegistryQuery): Promise<{ text: string |
   const modality = term(d.modality, 3);
   const device = /device|diagnostic/i.test(`${d.sector} ${d.modality}`);
   const failed: string[] = [];
-  const soft = async <T,>(name: string, p: Promise<T>, empty: T): Promise<T> => {
+  // Which lookups failed, so a registry that did not answer is never reported as "none found".
+  const down = new Set<string>();
+  const soft = async <T,>(name: string, p: Promise<T>, empty: T, part = name): Promise<T> => {
     try {
       return await p;
     } catch (err) {
       console.warn(`[registry] ${name} lookup failed: ${err instanceof Error ? (err.cause instanceof Error ? err.cause.message : err.message) : String(err)}`);
       failed.push(name);
+      down.add(part);
       return empty;
     }
   };
+  const unknown = (name: string) => `Could not be checked: ${name} did not respond this time. This is not evidence that nothing exists; check it directly.`;
   const none = { count: 0, lines: [] as string[] };
   // PubMed allows three requests a second without a key, so its two searches run in turn.
   const pubmedBoth = async () => {
-    const papers = company ? await soft("PubMed", pubmed(`"${company}"[Affiliation] OR "${company}"[Title/Abstract]`, 8), none) : none;
+    const papers = company ? await soft("PubMed", pubmed(`"${company}"[Affiliation] OR "${company}"[Title/Abstract]`, 8), none, "papers") : none;
     const reviews = indication ? await soft("PubMed", pubmed(`("${indication}"[Title/Abstract])${modality ? ` AND ("${modality}"[Title/Abstract])` : ""} AND review[Publication Type] AND ("last 3 years"[PDat])`, 5), none) : none;
     return { papers, reviews };
   };
   const [own, field, fda, { papers, reviews }] = await Promise.all([
-    company ? soft("ClinicalTrials.gov", companyTrials(company), [] as string[]) : Promise.resolve([] as string[]),
-    indication ? soft("ClinicalTrials.gov", indicationTrials(indication), { total: 0, lines: [] as string[] }) : Promise.resolve({ total: 0, lines: [] as string[] }),
+    company ? soft("ClinicalTrials.gov", companyTrials(company), [] as string[], "own") : Promise.resolve([] as string[]),
+    indication ? soft("ClinicalTrials.gov", indicationTrials(indication), { total: 0, lines: [] as string[] }, "field") : Promise.resolve({ total: 0, lines: [] as string[] }),
     device
       ? (modality || indication ? soft("openFDA", deviceClearances(modality || indication), [] as string[]) : Promise.resolve([] as string[]))
       : indication ? soft("openFDA", approvedForIndication(indication), [] as string[]) : Promise.resolve([] as string[]),
@@ -159,19 +163,19 @@ export async function registryLookup(d: RegistryQuery): Promise<{ text: string |
   ]);
   const sections: string[] = [];
   sections.push(
-    `### ClinicalTrials.gov: trials sponsored by ${company || "the company"}\n${own.length ? own.join("\n") : `No registered trials found with "${company}" as sponsor. This is expected for a preclinical company; for one claiming clinical data, ask which registry the trial is on.`}`,
+    `### ClinicalTrials.gov: trials sponsored by ${company || "the company"}\n${own.length ? own.join("\n") : down.has("own") ? unknown("ClinicalTrials.gov") : `No registered trials found with "${company}" as sponsor. This is expected for a preclinical company; for one claiming clinical data, ask which registry the trial is on.`}`,
   );
   if (indication) {
     sections.push(
-      `### ClinicalTrials.gov: active industry-sponsored trials in ${indication}\n${field.total ? `${field.total} active industry trial${field.total === 1 ? "" : "s"} in total; the most recently updated:\n${field.lines.join("\n")}` : "None found."}`,
+      `### ClinicalTrials.gov: active industry-sponsored trials in ${indication}\n${field.total ? `${field.total} active industry trial${field.total === 1 ? "" : "s"} in total; the most recently updated:\n${field.lines.join("\n")}` : down.has("field") ? unknown("ClinicalTrials.gov") : "None found."}`,
     );
   }
   if (fda.length || indication || modality) {
     sections.push(device
-      ? `### FDA 510(k) clearances for similar devices (most recent first)\n${fda.length ? fda.join("\n") : "None found for this device type."}`
-      : `### FDA-approved drugs whose label covers ${indication} (standard of care)\n${fda.length ? fda.join("\n") : "None found."}`);
+      ? `### FDA 510(k) clearances for similar devices (most recent first)\n${fda.length ? fda.join("\n") : down.has("openFDA") ? unknown("openFDA") : "None found for this device type."}`
+      : `### FDA-approved drugs whose label covers ${indication} (standard of care)\n${fda.length ? fda.join("\n") : down.has("openFDA") ? unknown("openFDA") : "None found."}`);
   }
-  sections.push(`### PubMed: papers naming ${company || "the company"}\n${papers.lines.length ? papers.lines.join("\n") : "None found."}`);
+  sections.push(`### PubMed: papers naming ${company || "the company"}\n${papers.lines.length ? papers.lines.join("\n") : down.has("papers") ? unknown("PubMed") : "None found."}`);
   if (reviews.lines.length) sections.push(`### PubMed: recent reviews of ${[indication, modality].filter(Boolean).join(" and ")}\n${reviews.lines.join("\n")}`);
   const anything = own.length || field.lines.length || fda.length || papers.lines.length || reviews.lines.length;
   if (!anything && failed.length) return { text: null, failed: [...new Set(failed)] };

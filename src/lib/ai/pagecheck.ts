@@ -190,7 +190,7 @@ export async function checkQuotesOnPages(memo: Memo): Promise<{ memo: Memo; chec
   });
   const missing = new Map(checks.filter((c) => c.status === "not_found").map((c) => [c.id, c]));
   // A missing quote behind a score is serious (it forces a correction); elsewhere it is a warning.
-  const behindScore = new Set((memo.scorecard ?? []).flatMap((s) => s.evidenceIds ?? []));
+  const behindScore = new Set((memo.scorecard ?? []).flatMap((s) => (s.evidenceIds ?? []).map((x) => x.replace(/[[\]\s]/g, "").toUpperCase())));
   const issues: Issue[] = [];
   const evidence = memo.evidence.map((e) => {
     const c = missing.get(e.id);
@@ -199,7 +199,7 @@ export async function checkQuotesOnPages(memo: Memo): Promise<{ memo: Memo; chec
       location: `evidence ${e.id}`,
       excerpt: (e.quote ?? "").slice(0, 300),
       problem: "MISQUOTED",
-      severity: e.status === "VERIFIED_IN_SOURCE" && behindScore.has(e.id) ? "HIGH" : "MEDIUM",
+      severity: e.status === "VERIFIED_IN_SOURCE" && behindScore.has(e.id.trim().toUpperCase()) ? "HIGH" : "MEDIUM",
       explanation: `GAIA fetched ${c.url} and this quote is not on the page.`,
       correction: "Quote the page exactly, cite the page the quote actually comes from, or mark the claim NEEDS_VERIFICATION.",
       origin: "automated",

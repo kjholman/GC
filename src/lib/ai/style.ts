@@ -28,12 +28,15 @@ export function plainPunctuation(text: string): string {
     .replace(/\s+,/g, ",");
 }
 
-/** Deeply apply plainPunctuation to every string in a JSON-like value. */
+/** Fields copied word for word from a source: never restyled, or they would no longer match it. */
+const VERBATIM_KEYS = new Set(["quote", "cited_text", "citedText"]);
+
+/** Deeply apply plainPunctuation to every string in a JSON-like value, except verbatim quotes. */
 export function sanitizeStrings<T>(value: T): T {
   if (typeof value === "string") return plainPunctuation(value) as T;
   if (Array.isArray(value)) return value.map(sanitizeStrings) as T;
   if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, sanitizeStrings(v)])) as T;
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, VERBATIM_KEYS.has(k) ? v : sanitizeStrings(v)])) as T;
   }
   return value;
 }

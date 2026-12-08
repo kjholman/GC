@@ -9,7 +9,7 @@ import { firmPassages, type Passage } from "../knowledge/passages";
 import { findPrecedents, refreshEmbeddings, similarity } from "../training/retrieval";
 import { StopRequested, noteResume, partialRecorder, resumeBlock, saveNotes, savedNotes, savedPartial, watchStop } from "./partial";
 import { coverageNote, prepareFiles, type InputFile, type PreparedFiles } from "./files";
-import { FALLBACK_BETA, anthropic, structuredCall, textOf, type ContentBlock, type StructuredArgs } from "./client";
+import { FALLBACK_BETA, anthropic, isTransient, structuredCall, type ContentBlock, type StructuredArgs } from "./client";
 import { plainPunctuation } from "./style";
 import { isCreditError, recordCreditOk, recordCreditProblem } from "./credit";
 import { assertCredit, isCreditLimitError } from "../credits/limits";
@@ -24,7 +24,7 @@ import { cleanDomain, inspectLogo, logoFromWebsite, websiteFromText } from "../d
 import { refreshSlug } from "../deals/slug";
 import { sendAnalysisProblem, sendAnalysisReady } from "../mailer";
 import { FEEDBACK_AREA_LABEL } from "../feedback/options";
-import { FACT_CHECK_EFFORT, automatedChecks, correctionsBlock, modelFactCheck, sourceTexts, summarise, type Issue, type VerificationReport } from "./verify";
+import { automatedChecks, correctionsBlock, modelFactCheck, sourceTexts, summarise, type Issue, type VerificationReport } from "./verify";
 import { checkQuotesOnPages, pageChecksEnabled, quoteOnPage } from "./pagecheck";
 import { compareOpinion, secondViewReason, type SecondOpinionRecord } from "./second";
 import { FOLLOW_UP_EXTRACT_PROMPT, FollowUpSchema, applyFollowUp, claimsToCheck, followUpBudget, followUpPrompt, followUpSection, validateChecks, type FollowUpCheck } from "./followup";
@@ -145,9 +145,13 @@ export function footprintOf(registry: string | null, stage: string | null | unde
   if (!registry) return null;
   const section = (title: RegExp) => registry.split(/\n### /).find((x) => title.test(x.split("\n")[0])) ?? "";
   const items = (t: string) => t.split("\n").filter((l) => l.startsWith("- ")).length;
+  const own = section(/^ClinicalTrials\.gov: trials sponsored by/);
+  const papers = section(/^PubMed: papers naming/);
+  // A lookup that failed says nothing about the company's record: keep the full budget.
+  if (/Could not be checked/.test(own) || /Could not be checked/.test(papers)) return null;
   return {
-    ownTrials: items(section(/^ClinicalTrials\.gov: trials sponsored by/)),
-    papers: items(section(/^PubMed: papers naming/)),
+    ownTrials: items(own),
+    papers: items(papers),
     early: /pre-?clinical|discovery|seed|pre-?seed|research|concept/i.test(stage ?? ""),
   };
 }
@@ -245,8 +249,9 @@ export async function fingerprint(docs: ContentBlock[]): Promise<Fingerprint> {
     schema: FingerprintSchema,
     tier: "fast",
     step: "reading the materials",
-    effort: "low",
-    maxTokens: 12000,
+    // The dossier is all the research passes see of the materials, so it is read with care.
+    effort: "medium",
+    maxTokens: 24000,
     content: [...docs, { type: "text", text: FINGERPRINT_PROMPT }],
   });
   return { ...data, tags: data.tags.map((t) => t.toLowerCase().trim()).filter(Boolean).slice(0, 15) };
@@ -287,7 +292,7 @@ export async function webResearch(step: string, prompt: string, input: ContentBl
   try {
     const first = await researchTurns(step, messages, limits, progress);
     let notes = first?.text ?? null;
-    // Second round on what the first left open. It gets the same request (a cache hit), the
+    // Second round on what the first left open. It gets the same request and tools (a cache hit), the
     // first round's notes and the list of pages already read, not the pages themselves: those
     // can run to hundreds of thousands of tokens, and any page can be opened again if a detail
     // is missing from the notes. Skipped for small lookups and when resuming (the resume
@@ -300,20 +305,54 @@ export async function webResearch(step: string, prompt: string, input: ContentBl
         { role: "user", content: `${RESEARCH_GAP_PROMPT}${read.length ? `\n\nPages you have already read in full (open one again only if your notes lack a detail you need):\n${read.map((u) => `- ${u}`).join("\n")}` : ""}` },
       ];
       progress.add("\n\n");
-      const more = await researchTurns(step, gap, { search: Math.ceil(limits.search / 2), fetch: Math.ceil(limits.fetch / 2) }, progress).catch((err) => {
+      const budget = { search: Math.ceil(limits.search / 2), fetch: Math.ceil(limits.fetch / 2) };
+      gap[2] = { role: "user", content: `${gap[2].content as string}\n\nFor this round, use at most ${budget.search} searches and ${budget.fetch} page reads.` };
+      // The tool definitions stay exactly as in the first round, so the request prefix is read
+      // from the cache; the smaller budget is stated above and enforced by counting.
+      const more = await researchTurns(step, gap, limits, progress, budget).catch((err) => {
         if (mustStop(err)) throw err;
         console.warn(`[analyst] ${step}: further research failed, keeping the first round: ${describeError(err).slice(0, 160)}`);
         return null;
       });
       if (more?.text) notes = `${notes}\n\n${more.text}`;
     }
-    const result = prior ? plainPunctuation(`${prior}${notes ?? ""}`.trim()) || null : notes;
+    // House style on the text written before the interruption; cited text is left as quoted.
+    const result = prior ? `${plainPunctuation(prior)}${notes ?? ""}`.trim() || null : notes;
     // Saved at once, so a stop before the notes are used never pays for the searches again.
     if (result) await saveNotes(step, key, result);
     return result;
+  } catch (err) {
+    // A dropped connection or server error keeps what was written, for the next run to continue.
+    if (isTransient(err)) await progress.keep();
+    throw err;
   } finally {
     await progress.clear();
   }
+}
+
+/**
+ * A research turn's text with the passages the search tool cited, word for word, after the
+ * sentence that relies on them: `[url: "cited text"]`. The memo and the fact-check can then
+ * quote the source exactly. House style is applied to the model's own words only, never to
+ * the cited text, which must still match the page.
+ */
+export function researchText(content: Anthropic.Beta.BetaContentBlock[]): string {
+  const seen = new Set<string>();
+  return content
+    .filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === "text")
+    .map((b) => {
+      const cites = (b.citations ?? [])
+        .filter((c): c is Anthropic.Beta.BetaCitationsWebSearchResultLocation => c.type === "web_search_result_location" && !!c.url && !!c.cited_text)
+        .map((c) => ({ url: c.url, text: c.cited_text.replace(/\s+/g, " ").trim().slice(0, 400) }))
+        .filter((c) => {
+          const k = `${c.url} ${c.text}`;
+          if (seen.has(k)) return false;
+          seen.add(k);
+          return true;
+        });
+      return plainPunctuation(b.text) + cites.map((c) => ` [${c.url}: "${c.text}"]`).join("");
+    })
+    .join("");
 }
 
 async function researchTurns(
@@ -321,8 +360,20 @@ async function researchTurns(
   messages: Anthropic.Beta.BetaMessageParam[],
   limits: { search: number; fetch: number },
   progress: ReturnType<typeof partialRecorder>,
+  /** Searches and page reads this round may use, if fewer than the tools allow (counted across turns). */
+  budget: { search: number; fetch: number } = limits,
 ): Promise<{ text: string; content: Anthropic.Beta.BetaContentBlock[] } | null> {
-  for (let turn = 0; turn < 10; turn++) {
+  // Text from every turn is kept: a turn that pauses (the server's tool loop hit its limit)
+  // or reaches the output limit has already written findings that the next turn continues.
+  const parts: string[] = [];
+  const used = { search: 0, fetch: 0 };
+  let lastStop: string | null = null;
+  let last: Anthropic.Beta.BetaContentBlock[] = [];
+  const gathered = () => {
+    const text = parts.join("\n\n").trim();
+    return text ? { text, content: last } : null;
+  };
+  for (let turn = 0; turn < 12; turn++) {
     await assertCredit();
     const stream = anthropic().beta.messages.stream({
       // Research is gathering and summarising, so it runs on the cheaper model.
@@ -354,27 +405,55 @@ async function researchTurns(
     try {
       response = await stream.finalMessage();
     } catch (err) {
+      // A cut-off request is still billed for its input and what it wrote.
+      const cut = stream.currentMessage;
+      if (cut?.usage) {
+        try {
+          recordUsage(cut.model, cut.usage, `${step} (cut off)`);
+        } catch {}
+      }
       if (watch.stopped()) {
         await progress.keep();
         throw new StopRequested();
+      }
+      // A continuation that fails keeps what the earlier turns found, rather than losing the area.
+      if ((lastStop === "pause_turn" || lastStop === "max_tokens") && parts.length && !mustStop(err)) {
+        console.warn(`[analyst] ${step}: continuing the research failed; keeping what was found (${describeError(err).slice(0, 160)})`);
+        return gathered();
       }
       throw err;
     } finally {
       watch.end();
     }
-    checkRegion(response.usage, step);
+    lastStop = response.stop_reason ?? null;
     recordUsage(response.model, response.usage, step);
+    checkRegion(response.usage, step);
     void recordCreditOk().catch(() => {});
-    if (response.stop_reason === "refusal") return null;
-    if (response.stop_reason === "pause_turn") {
-      // Server-side tool loop hit its iteration limit; resume where it left off.
+    last = response.content;
+    const text = researchText(response.content).trim();
+    if (text) parts.push(text);
+    used.search += response.usage.server_tool_use?.web_search_requests ?? 0;
+    used.fetch += response.usage.server_tool_use?.web_fetch_requests ?? 0;
+    if (response.stop_reason === "refusal") return gathered();
+    if (response.stop_reason === "pause_turn" || response.stop_reason === "max_tokens") {
+      // Paused by the server's tool loop, or cut off by the output limit: continue the same
+      // turn. Each request may use the tools' full allowance, so the budget is counted across
+      // turns: once it is spent, a paused turn is not continued and what was found is kept.
+      if (response.stop_reason === "pause_turn" && used.search >= budget.search && used.fetch >= budget.fetch && parts.join("").length > 1000) {
+        console.warn(`[analyst] ${step}: search and reading budget spent; keeping the notes written so far`);
+        return gathered();
+      }
       messages.push({ role: "assistant", content: response.content });
+      if (response.stop_reason === "max_tokens") {
+        console.warn(`[analyst] ${step}: notes reached the output limit; continuing`);
+        messages.push({ role: "user", content: "Your notes were cut off at the output limit. Continue from exactly where you stopped, without repeating anything already written." });
+      }
       continue;
     }
-    const text = plainPunctuation(textOf(response.content).trim());
-    return text ? { text, content: response.content } : null;
+    return gathered();
   }
-  return null;
+  // Out of turns: keep what was found rather than lose the whole area.
+  return gathered();
 }
 
 /** Sites the web research never uses: WEB_RESEARCH_BLOCKED_DOMAINS (comma-separated) or the default list. */
@@ -778,6 +857,8 @@ export async function underwrite(args: {
   cache?: { firm?: boolean; docs?: boolean };
   /** The questions research was set to settle. */
   plan?: ResearchPlan | null;
+  /** The competitor sweep's research notes, which the table above is drawn from. */
+  competitorNotes?: string | null;
   /** Registry lookups, for the research plan. */
   registry?: string | null;
 }) {
@@ -794,8 +875,38 @@ export async function underwrite(args: {
 export async function correctMemo(args: Parameters<typeof underwrite>[0], draft: Memo, issues: Issue[]) {
   const base = memoCallArgs({ ...args, corrections: correctionsBlock(issues, draft, { patch: true }) });
   const { data, usage, model } = await structuredCall({ ...base, schema: MemoPatchSchema, mode: "json", step: "memo correction" });
-  const { memo, changed } = applyMemoPatch(draft, data);
+  let { memo, changed } = applyMemoPatch(draft, data);
+  // Sections that must follow from a fix but were not returned: asked for once more, so the
+  // merged memo never says one thing in its scores and another in its call, reasons or email.
+  const loose = looseEnds(draft, memo, changed);
+  if (loose.length) {
+    console.warn(`[analyst] correction left ${loose.length} consequential section(s) unchanged; asking for them`);
+    const followUp = `${correctionsBlock(issues, memo, { patch: true })}\n\n## Sections that must now be returned\nThe corrected memo above is inconsistent. Return these sections, each complete and consistent with the rest of the memo:\n${loose.map((l) => `- ${l}`).join("\n")}`;
+    const more = await structuredCall({ ...memoCallArgs({ ...args, corrections: followUp }), schema: MemoPatchSchema, mode: "json", step: "memo correction (follow-through)" });
+    const merged = applyMemoPatch(memo, more.data);
+    memo = merged.memo;
+    changed = [...new Set([...changed, ...merged.changed])];
+    usage.input_tokens += more.usage.input_tokens;
+    usage.output_tokens += more.usage.output_tokens;
+  }
   return { memo, usage, model, changed };
+}
+
+/** What a correction changed without changing what follows from it. */
+export function looseEnds(draft: Memo, memo: Memo, changed: string[]): string[] {
+  const out: string[] = [];
+  const has = (k: string) => changed.includes(k);
+  if (memo.recommendation !== draft.recommendation && !has("founderEmail")) out.push("founderEmail: the recommendation changed, so the email to the founders must match the new call.");
+  if (memo.recommendation !== draft.recommendation && !has("executiveSummary")) out.push("executiveSummary: the recommendation changed.");
+  if (memo.recommendation !== "ADVANCE_TO_DILIGENCE" && !(memo.passReasons ?? []).length) out.push("passReasons: a memo that does not advance must give its reasons.");
+  if (memo.recommendation === "ADVANCE_TO_DILIGENCE" && !memo.dueDiligencePlan) out.push("dueDiligencePlan: a memo that advances must give the diligence plan.");
+  if (has("scorecard") && !has("overallScore") && JSON.stringify(draft.scorecard.map((x) => x.score)) !== JSON.stringify(memo.scorecard.map((x) => x.score))) {
+    out.push("overallScore, recommendation and conviction: the scores changed, so confirm or revise them (return them even if unchanged).");
+  }
+  const ids = new Set(memo.evidence.map((e) => e.id.trim().toUpperCase()));
+  const dangling = memo.scorecard.filter((x) => (x.evidenceIds ?? []).some((id) => !ids.has(id.replace(/[[\]\s]/g, "").toUpperCase())));
+  if (dangling.length) out.push(`scorecard: ${dangling.map((x) => x.dimension).join(", ")} cite evidence entries no longer in the ledger.`);
+  return out;
 }
 
 /** Words that must never reach an outside search: the firm, its terms and its internal criteria. */
@@ -803,7 +914,8 @@ const CONFIDENTIAL_RE = /\bgenesys\b|\bthe firm\b|\bour (fund|firm|cheque|check|
 
 /** The plan's questions for one research area (or all of them, for the memo). */
 export function planBlock(plan: ResearchPlan, area: Pass | "competitors" | "memo"): string | null {
-  const qs = plan.questions.filter((q) => area === "memo" || q.area === area || (area === "competitors" && q.area === "market"));
+  // Each question has one owner, so no two researchers spend searches on it.
+  const qs = plan.questions.filter((q) => area === "memo" || q.area === area);
   if (!qs.length) return null;
   const lines = qs.map((q, i) => `${i + 1}. ${q.question}\n   Why it matters: ${q.why}\n   What would settle it: ${q.whatWouldSettleIt}${area === "memo" ? ` (area: ${q.area})` : ""}`);
   return area === "memo"
@@ -854,7 +966,7 @@ export function memoCallArgs(args: Parameters<typeof underwrite>[0]): Structured
       : "",
     args.coverage ?? "",
     priorBlock ? `\n${priorBlock}` : "",
-    args.competitors ? `\n${competitorBlock(JSON.stringify(args.competitors))}` : "\n(No competitive sweep was available. Base market.comparableOutcomes on the materials and research brief, and flag that a full competitor sweep is outstanding.)",
+    args.competitors ? `\n${competitorBlock(JSON.stringify(args.competitors))}${args.competitorNotes ? `\n\n### The competitor research notes the table was drawn from (quote these)\n${args.competitorNotes}` : ""}` : "\n(No competitive sweep was available. Base market.comparableOutcomes on the materials and research brief, and flag that a full competitor sweep is outstanding.)",
     precedents ? `\n${precedents}` : "\n(No sufficiently similar precedents in Genesys' deal archive; set portfolioFit.historicalPrecedents to an empty list.)",
     args.plan?.questions.length ? `\n${planBlock(args.plan, "memo")}` : "",
     args.research
@@ -904,7 +1016,8 @@ export function errorDetail(err: unknown): string {
 function isRetryableRejection(err: unknown) {
   if (isCreditError(err)) return false;
   if (err instanceof Anthropic.APIError) return err.status === 400 || err.status === 413 || err.status === 422;
-  return err instanceof SyntaxError || (err instanceof Error && /parse|ZodError|invalid_type|exceeded the maximum output/i.test(`${err.name} ${err.message}`));
+  // Not the output limit: a long answer is continued, and sending the documents differently would not shorten it.
+  return err instanceof SyntaxError || (err instanceof Error && /parse|ZodError|invalid_type/i.test(`${err.name} ${err.message}`));
 }
 
 /**
@@ -962,7 +1075,7 @@ export type Checkpoint = {
   sweep?: { notes: string; sweep: CompetitorSweep };
   draft?: { memo: Memo; model: string; docsKey: string };
   /** The fact-checked memo; final = corrections (if any) done and re-checked. */
-  checked?: { memo: Memo; report: VerificationReport; docsKey: string; final: boolean };
+  checked?: { memo: Memo; report: VerificationReport; docsKey: string; final: boolean; firstIssues?: Issue[] };
   /** Follow-up research on the draft's open claims, for the same draft. */
   followUp?: { docsKey: string; notes: string | null; checks: FollowUpCheck[] };
   /** The independent second assessment of a borderline call, for the same documents. */
@@ -1298,13 +1411,21 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
     const researchFrom = usable.find((a) => (a.checkpoint as Checkpoint | null)?.research || a.research);
     const researchAge = researchFrom ? Date.now() - (researchFrom.completedAt ?? researchFrom.createdAt).getTime() : Infinity;
     // A re-run refreshes web research only if it is more than 30 days old; follow-ups always reuse it.
-    const refresh = analysis.refreshResearch || (analysis.trigger === "RERUN" && researchAge > 30 * 24 * 60 * 60 * 1000);
+    // Research older than 30 days is redone, whatever started this version.
+    const MONTH = 30 * 24 * 60 * 60 * 1000;
+    const refresh = analysis.refreshResearch || researchAge > MONTH;
     // The deal keeps every piece of research ever done for it; earlier versions are the backup.
     const store = (deal.researchStore ?? {}) as ResearchStore;
-    const fresh = (at?: string) => !!at && !analysis.refreshResearch && (!refresh || Date.now() - new Date(at).getTime() < 30 * 24 * 60 * 60 * 1000);
+    const fresh = (at?: string) => !!at && !analysis.refreshResearch && Date.now() - new Date(at).getTime() < MONTH;
+    // The science and company passes check the materials' own claims, so they are redone when
+    // documents arrived after them; the other areas are about the field and stay valid.
+    const newestFile = Math.max(0, ...deal.documents.map((d) => d.createdAt.getTime()));
+    const checksClaims = (k: Pass) => k === "science" || k === "company";
+    const covers = (k: Pass, at?: string | Date | null) => !checksClaims(k) || (!!at && new Date(at).getTime() >= newestFile);
+    const researchFromAt = researchFrom ? researchFrom.completedAt ?? researchFrom.createdAt : null;
     const priorPass = (k: Pass) =>
-      (fresh(store.passes?.[k]?.at) ? store.passes?.[k]?.text : undefined) ??
-      (refresh ? undefined : usable.map((a) => (a.checkpoint as Checkpoint | null)?.research?.[k]).find(Boolean));
+      (fresh(store.passes?.[k]?.at) && covers(k, store.passes?.[k]?.at) ? store.passes?.[k]?.text : undefined) ??
+      (refresh || !covers(k, researchFromAt) ? undefined : usable.map((a) => (a.checkpoint as Checkpoint | null)?.research?.[k]).find(Boolean));
     const passes: Partial<Record<Pass, string>> = {};
     for (const k of PASSES) {
       const v = own.research?.[k] ?? priorPass(k);
@@ -1344,7 +1465,8 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
         return { text: null, failed: ["all registries"] };
       });
       registry = found.text;
-      if (registry) await saveDealResearch(deal.id, { registry: { text: registry, at: new Date().toISOString() } });
+      // Only a complete lookup is kept for reuse; one with a registry that did not answer is tried again next time.
+      if (registry && !found.failed.length) await saveDealResearch(deal.id, { registry: { text: registry, at: new Date().toISOString() } });
       const cited = registry ? new Set(registry.match(URL_RE) ?? []).size : 0;
       await logStep(
         analysisId,
@@ -1405,7 +1527,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
           const out = await researchPlan({
             companyName, docs: blocks, firmContext, precedents, research: null,
             analystContext: analysis.analystContext, instructions: analysis.instructions, registry,
-            cache: { docs: env.analysisEffort === FACT_CHECK_EFFORT },
+            cache: { docs: true },
           });
           plan = out.plan;
           await saveCheckpoint(analysisId, { plan: { docsKey, plan } });
@@ -1498,22 +1620,26 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       prior: prior.filter((a) => !deal.freshStartAt || a.createdAt > deal.freshStartAt),
       research,
       competitors,
+      competitorNotes,
       precedents,
       firmContext,
       analystContext: analysis.analystContext,
       instructions: analysis.instructions,
       portfolioContext,
-      // The documents are cached for an hour after the memo is written, so the fact-check, a
-      // correction and a second assessment read them at a fraction of the price. Only worth it
-      // when the fact-check runs at the memo's effort (otherwise it cannot share the cache).
-      cache: { docs: env.analysisEffort === FACT_CHECK_EFFORT },
+      // The documents are cached for an hour by the research plan (or the memo), so the memo,
+      // fact-check, a correction and a second assessment read them at a fraction of the price.
+      // All of them run at the memo's effort, so they share the one cached prefix.
+      cache: { docs: true },
       plan,
     };
     if (analysis.instructions) await logStep(analysisId, `Following the team's instructions: "${analysis.instructions.slice(0, 280)}${analysis.instructions.length > 280 ? "…" : ""}"`, "info");
     await logStep(analysisId, prior.length ? "Writing the updated memo with the new information" : "Writing the memo: science, team, IP, market, financials and fit with Genesys", "start");
-    // A draft written before an interruption, for the same documents and note, is reused (docsKey, above).
+    // Work saved before an interruption (draft, follow-up, fact-check, correction, second
+    // assessment) is reused only for the same documents, note and research: a version with new
+    // or refreshed research writes its memo again.
+    const workKey = createHash("sha256").update(docsKey).update("\u0000").update(research ?? "").update("\u0000").update(competitorNotes ?? "").digest("hex").slice(0, 24);
     // The saved work (draft, then its fact-check) comes from one interrupted run, so they belong together.
-    const draftSource = [own, ...usable.filter((a) => a.status !== "COMPLETE").map((a) => (a.checkpoint ?? {}) as Checkpoint)].find((c) => c.draft?.docsKey === docsKey);
+    const draftSource = [own, ...usable.filter((a) => a.status !== "COMPLETE").map((a) => (a.checkpoint ?? {}) as Checkpoint)].find((c) => c.draft?.docsKey === workKey);
     const savedDraft = draftSource?.draft;
     const textDocs = textOnlyDocs(deal.documents);
     // Live progress: each part of the memo is logged as it starts being written.
@@ -1546,7 +1672,16 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
     const writeMemo = (extra: Partial<Parameters<typeof underwrite>[0]>, what: string) =>
       withFallbacks(analysisId, what, [
         { label: "as usual", run: () => underwrite({ ...underwriteArgs, ...extra }) },
-        { label: "with the documents as plain text", run: () => underwrite({ ...underwriteArgs, ...extra, docs: textDocs }) },
+        {
+          label: "with the documents as plain text",
+          run: async () => {
+            const out = await underwrite({ ...underwriteArgs, ...extra, docs: textDocs });
+            // Every later step (fact-check, correction, second assessment) sends the documents the
+            // API accepted, and reads them from the cache this request wrote.
+            underwriteArgs.docs = textDocs;
+            return out;
+          },
+        },
       ]);
     const tMemo = Date.now();
     const draftSections = sectionLogger("Writing the memo");
@@ -1556,7 +1691,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
     await draftSections.end();
     if (!savedDraft) await saveTiming(analysisId, "Writing the memo", Date.now() - tMemo);
     if (savedDraft) await logStep(analysisId, "Re-using the draft memo written before the interruption", "info");
-    else await saveCheckpoint(analysisId, { draft: { memo: draft.memo, model: draft.model, docsKey } });
+    else await saveCheckpoint(analysisId, { draft: { memo: draft.memo, model: draft.model, docsKey: workKey } });
     await logStep(analysisId, `Draft memo written: ${RECOMMENDATION_TEXT[draft.memo.recommendation]}, score ${draft.memo.overallScore}/100${savedDraft ? "" : ` (${fmtElapsed(Date.now() - tMemo)})`}`, "done");
     let memo = draft.memo;
     const usage = { ...draft.usage };
@@ -1565,7 +1700,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
     // ── Follow-up research: one focused search round on the claims the draft rests on but
     // could not confirm. Confirmed claims are marked verified; contradicted ones must be corrected.
     const companyDomain = cleanDomain(deal.website ?? memo.company.website ?? "") || null;
-    const savedFollow = draftSource?.followUp?.docsKey === docsKey ? draftSource.followUp : undefined;
+    const savedFollow = draftSource?.followUp?.docsKey === workKey ? draftSource.followUp : undefined;
     let followNotes: string | null = savedFollow?.notes ?? null;
     let followChecks: FollowUpCheck[] = savedFollow?.checks ?? [];
     let followIssues: Issue[] = [];
@@ -1577,7 +1712,13 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       const tFu = Date.now();
       await logStep(analysisId, `Checking ${plural(open.length, "claim")} the draft relies on but could not confirm: ${open.map((c) => c.id).join(", ")}`, "start");
       try {
-        followNotes = await webResearch("research: follow-up", followUpPrompt(companyName, open), researchInput(dossier, blocks), followUpBudget(open.length), { gapRound: false });
+        // The research already done goes with it, so the searches go after what it left open.
+        const already = [research, competitorNotes].filter(Boolean).join("\n\n");
+        const followInput: ContentBlock[] = [
+          ...researchInput(dossier, blocks),
+          ...(already ? [{ type: "text" as const, text: `## Research already done for this deal\nDo not repeat these searches. Where this research already settles a claim with an independent source and a verbatim quote, you may report that; otherwise search for what it leaves open.\n\n${already}` }] : []),
+        ];
+        followNotes = await webResearch("research: follow-up", followUpPrompt(companyName, open), followInput, followUpBudget(open.length), { gapRound: false });
         if (followNotes) {
           const { data } = await structuredCall({
             schema: FollowUpSchema,
@@ -1604,7 +1745,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
         console.error("[analyst] follow-up research failed; continuing without it", err);
         await logStep(analysisId, `Couldn't complete the follow-up checks; the fact-check will flag the open claims instead (${errorDetail(err).slice(0, 160)})`, "warn");
       }
-      await saveCheckpoint(analysisId, { followUp: { docsKey, notes: followNotes, checks: followChecks } });
+      await saveCheckpoint(analysisId, { followUp: { docsKey: workKey, notes: followNotes, checks: followChecks } });
       await saveTiming(analysisId, "Follow-up checks", Date.now() - tFu);
       const count = (v: FollowUpCheck["verdict"]) => followChecks.filter((c) => c.verdict === v).length;
       if (followNotes) {
@@ -1638,14 +1779,37 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       research: webSources,
       portfolioNames,
       precedentNames: precedents.historical.map((h) => h.companyName),
+      // The other sources the memo may quote, so a correct quote from them is not flagged.
+      firm: systemBlocks(firmContext).map((b) => b.text).join("\n"),
+      precedents: precedentsBlock(precedents),
+      competitors: competitors ? JSON.stringify(competitors) : null,
+      teamNote: [analysis.analystContext, analysis.instructions].filter(Boolean).join("\n") || null,
     };
     const precedentsText = precedentsBlock(precedents);
-    // The fact-check starts with exactly the memo's instructions and documents, so it checks
-    // against the firm's rules and reads the documents from the memo's cache.
-    const shared = memoCallArgs(underwriteArgs);
-    const factSystem = shared.system;
-    const factDocs = shared.content.slice(0, -1);
+    // What the memo was told beyond the files, so the fact-check judges it by the same brief.
+    const priorBlock = underwriteArgs.prior.length ? priorAnalysesBlock(underwriteArgs.prior) : null;
+    const factContext = [
+      analysis.analystContext ? `### Note from the Genesys team\n${analysis.analystContext}` : "",
+      analysis.instructions ? `### Instructions from the Genesys team for this version (these override defaults)\n${analysis.instructions}` : "",
+      portfolioContext ? `### Portfolio context\n${portfolioContext}` : "",
+      coverage ? `### Coverage of the materials\n${coverage}` : "",
+      plan?.questions.length ? planBlock(plan, "memo") ?? "" : "",
+      priorBlock ? `### Earlier versions of this memo\n${priorBlock}` : "",
+    ].filter(Boolean).join("\n\n") || null;
+    // A contradiction the follow-up research found stands until the claim is changed: it is
+    // re-raised on the re-check if the corrected memo still makes the same claim.
+    const stillContradicted = (m: Memo) =>
+      followIssues.filter((i) => {
+        const id = /evidence\s+(E\d+)/i.exec(i.location)?.[1]?.toUpperCase();
+        const e = m.evidence.find((x) => x.id.trim().toUpperCase() === id);
+        return !!e && e.claim.slice(0, 300) === i.excerpt;
+      });
     const check = async (m0: Memo, revisions: number) => {
+      // The fact-check starts with exactly the memo's instructions and documents (the ones the API
+      // accepted), so it checks against the firm's rules and reads the documents from the cache.
+      const shared = memoCallArgs(underwriteArgs);
+      const factSystem = shared.system;
+      const factDocs = shared.content.slice(0, -1);
       // Web quotes are checked on the pages themselves before anything else.
       const pages = pageChecksEnabled() ? await checkQuotesOnPages(m0).catch((err) => {
         console.error("[analyst] page checks failed", err);
@@ -1661,21 +1825,30 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       }
       const auto0 = automatedChecks(m, verifyCtx);
       const auto = pages?.issues.length ? { ...auto0, issues: [...auto0.issues, ...pages.issues] } : auto0;
-      const fact = await modelFactCheck({ memo: auto.sanitized, docs: factDocs, system: factSystem, research: webSources, precedentsText }).catch((err) => {
+      const runCheck = () => modelFactCheck({ memo: auto.sanitized, docs: factDocs, system: factSystem, research: webSources, precedentsText, context: factContext });
+      // One retry: an unverified memo is a poor result, and the documents are read from the cache.
+      const fact = await runCheck().catch(async (err) => {
         if (mustStop(err)) throw err;
-        console.error("[analyst] fact-check failed", err);
-        return null;
+        console.error("[analyst] fact-check failed; trying once more", err);
+        await logStep(analysisId, `The fact-check did not complete; trying once more (${errorDetail(err).slice(0, 160)})`, "warn");
+        return runCheck().catch((err2) => {
+          if (mustStop(err2)) throw err2;
+          console.error("[analyst] fact-check failed again", err2);
+          return null;
+        });
       });
-      // Contradictions found by the follow-up checks count as serious issues on the first check.
-      const automated = revisions === 0 && followIssues.length ? { ...auto, issues: [...auto.issues, ...followIssues] } : auto;
+      // Contradictions found by the follow-up checks count as serious issues, on the re-check too
+      // while the memo still makes the contradicted claim.
+      const contradicted = revisions === 0 ? followIssues : stillContradicted(auto.sanitized);
+      const automated = contradicted.length ? { ...auto, issues: [...auto.issues, ...contradicted] } : auto;
       const report = summarise(automated, fact, auto.sanitized, revisions);
-      return { memo: auto.sanitized, report: pages ? { ...report, pages: pages.summary } : report };
+      return { memo: auto.sanitized, report: pages ? { ...report, pages: pages.summary } : report, factChecked: !!fact };
     };
     // A fact-check (and correction) finished before an interruption, for the same draft, is reused.
-    const savedChecked = draftSource?.checked?.docsKey === docsKey ? draftSource.checked : undefined;
-    let checked: { memo: Memo; report: VerificationReport };
+    const savedChecked = draftSource?.checked?.docsKey === workKey ? draftSource.checked : undefined;
+    let checked: { memo: Memo; report: VerificationReport; factChecked?: boolean };
     // What the first check found (before any correction), for deciding on a second assessment.
-    let firstIssues: Issue[] = savedChecked?.report.issues ?? [];
+    let firstIssues: Issue[] = savedChecked?.firstIssues ?? savedChecked?.report.issues ?? [];
     if (savedChecked?.final) {
       checked = { memo: savedChecked.memo, report: savedChecked.report };
       await logStep(analysisId, "Re-using the fact-checked memo finished before the interruption", "info");
@@ -1686,11 +1859,13 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       } else {
         checked = await check(memo, 0);
       }
-      firstIssues = checked.report.issues;
+      if (!savedChecked) firstIssues = checked.report.issues;
       const serious = checked.report.issues.filter((i) => i.severity !== "LOW");
       const needsFix = checked.report.status === "FAILED" && serious.length > 0;
-      if (!savedChecked) await saveCheckpoint(analysisId, { checked: { ...checked, docsKey, final: !needsFix } });
-      const removed = checked.report.issues.filter((i) => i.correction === "remove").length;
+      // A memo whose fact-check could not run is not final: a resumed run checks it again.
+      if (!savedChecked) await saveCheckpoint(analysisId, { checked: { memo: checked.memo, report: checked.report, docsKey: workKey, final: !needsFix && checked.factChecked !== false, firstIssues } });
+      // Only what code actually removed (unsourced names, patents, URLs, precedents) is reported as removed.
+      const removed = checked.report.issues.filter((i) => i.origin === "automated" && i.correction === "remove").length;
       await logStep(
         analysisId,
         `${checked.report.issues.length
@@ -1705,19 +1880,26 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
         await logStep(analysisId, "Rewriting the memo to fix the serious points", "start");
         const fixSections = sectionLogger("Correcting the memo");
         // The correction edits the checked draft rather than starting again, so what passed stays as it was.
-        const savedFix = draftSource?.corrected?.docsKey === docsKey ? draftSource.corrected : undefined;
+        const savedFix = draftSource?.corrected?.docsKey === workKey ? draftSource.corrected : undefined;
         if (savedFix) await logStep(analysisId, "Re-using the corrected memo written before the interruption", "info");
         const revised = savedFix
           ? { memo: savedFix.memo, model: savedFix.model, usage: { input_tokens: 0, output_tokens: 0 } as Anthropic.Beta.BetaUsage }
           : await withFallbacks(analysisId, "memo-correction", [
               { label: "as usual", run: () => correctMemo({ ...underwriteArgs, onSection: fixSections }, checked.memo, serious) },
-              { label: "with the documents as plain text", run: () => correctMemo({ ...underwriteArgs, onSection: fixSections, docs: textDocs }, checked.memo, serious) },
+              {
+                label: "with the documents as plain text",
+                run: async () => {
+                  const out = await correctMemo({ ...underwriteArgs, onSection: fixSections, docs: textDocs }, checked.memo, serious);
+                  underwriteArgs.docs = textDocs;
+                  return out;
+                },
+              },
             ]);
         await fixSections.end();
         if (!savedFix && "changed" in revised) {
           await logStep(analysisId, `Corrected ${plural(revised.changed.length, "section")} (${revised.changed.map((k) => MEMO_SECTION_LABEL[k] ?? k).join(", ")}); the rest of the memo is kept as checked`, "info");
         }
-        if (!savedFix) await saveCheckpoint(analysisId, { corrected: { docsKey, memo: revised.memo, model: revised.model } });
+        if (!savedFix) await saveCheckpoint(analysisId, { corrected: { docsKey: workKey, memo: revised.memo, model: revised.model } });
         usage.input_tokens += revised.usage.input_tokens;
         usage.output_tokens += revised.usage.output_tokens;
         await setProgress(analysisId, "Re-checking the corrected memo", "checking");
@@ -1728,7 +1910,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
           checked.report.status === "FAILED" ? "warn" : "done",
         );
         await saveTiming(analysisId, "Correcting and re-checking", Date.now() - tFix);
-        await saveCheckpoint(analysisId, { checked: { ...checked, docsKey, final: true } });
+        await saveCheckpoint(analysisId, { checked: { memo: checked.memo, report: checked.report, docsKey: workKey, final: checked.factChecked !== false, firstIssues } });
       }
     }
     memo = { ...checked.memo, meme: checked.memo.meme ?? draft.memo.meme };
@@ -1736,7 +1918,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
 
     // ── Second opinion: when the call is close or rests on weak or contested evidence, an
     // independent assessment that has not seen the memo.
-    const savedSecond = draftSource?.secondOpinion?.docsKey === docsKey ? draftSource.secondOpinion : undefined;
+    const savedSecond = draftSource?.secondOpinion?.docsKey === workKey ? draftSource.secondOpinion : undefined;
     let secondOpinion: SecondOpinionRecord | null = savedSecond?.record ?? null;
     const closeCall = secondViewReason(memo, { firstIssues, report });
     if (!savedSecond && closeCall) {
@@ -1744,7 +1926,8 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
       const tSo = Date.now();
       await logStep(analysisId, `A second assessment is needed (${closeCall}); getting one that has not seen the memo`, "start");
       try {
-        const base = memoCallArgs(underwriteArgs);
+        // Without the earlier versions' calls and scores, so the second view is not anchored on them.
+        const base = memoCallArgs({ ...underwriteArgs, prior: [] });
         const last = base.content[base.content.length - 1] as { type: "text"; text: string };
         const { data } = await structuredCall({
           schema: SecondOpinionSchema,
@@ -1769,7 +1952,7 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
         console.error("[analyst] second opinion failed", err);
         await logStep(analysisId, `Couldn't get the second assessment; the memo stands on its own (${errorDetail(err).slice(0, 160)})`, "warn");
       }
-      await saveCheckpoint(analysisId, { secondOpinion: { docsKey, record: secondOpinion } });
+      await saveCheckpoint(analysisId, { secondOpinion: { docsKey: workKey, record: secondOpinion } });
       await saveTiming(analysisId, "Second assessment", Date.now() - tSo);
     }
 
@@ -1854,7 +2037,8 @@ async function runAnalysisSteps(analysisId: string): Promise<void> {
           }]
         : []),
       ...report.issues
-        .filter((i) => i.severity === "HIGH" && i.correction !== "remove")
+        // Items code removed are gone from the memo; anything else serious stays visible, even when the checker said "remove".
+        .filter((i) => i.severity === "HIGH" && !(i.origin === "automated" && i.correction === "remove"))
         .map((i) => ({
           area: "Fact-check", gap: `Unresolved: "${i.excerpt.slice(0, 160)}"`, whyItIsAGap: i.explanation,
           howToClose: `Verify this against the source before relying on the memo. ${i.correction}`.trim(), whoCanClose: "GENESYS_TEAM" as const, priority: "CRITICAL" as const,

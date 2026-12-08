@@ -75,21 +75,71 @@ async function structuredCallOnce<S extends z.ZodType>(args: Parameters<typeof s
   // Interrupted by a restart last time? Hand back what was written and continue from it.
   // In JSON mode the model writes only the rest, which is joined on; with a strict output
   // format the answer must be whole, so the model rewrites it from its own draft.
-  const prior = await savedPartial(args.step);
+  let prior = await savedPartial(args.step);
   if (prior) await noteResume(args.step, prior.length);
-  const content: ContentBlock[] = [
+  const base: ContentBlock[] = [
     ...args.content,
     ...(json
       ? [{ type: "text" as const, text: `Return only one JSON object, with no other text, that matches this JSON Schema exactly:\n${JSON.stringify(z.toJSONSchema(args.schema))}` }]
       : []),
-    ...(prior ? [{ type: "text" as const, text: resumeBlock(prior, json) }] : []),
   ];
-  const continuing = !!prior && json;
-  const progress = partialRecorder(args.step, continuing ? prior : "");
-  try {
-    return await streamStructured(args, content, json, continuing ? prior : null, progress);
-  } finally {
-    await progress.clear();
+  // An answer cut off by the output limit, or a connection that dropped mid-answer, is
+  // continued from the text already written (same request prefix, so the cached documents
+  // are read again at the cache price), rather than thrown away and paid for twice.
+  for (let attempt = 0; ; attempt++) {
+    const content: ContentBlock[] = [...base, ...(prior ? [{ type: "text" as const, text: resumeBlock(prior, json) }] : [])];
+    const continuing = !!prior && json;
+    const progress = partialRecorder(args.step, continuing ? prior! : "");
+    let keep = false;
+    try {
+      return await streamStructured(args, content, json, continuing ? prior : null, progress);
+    } catch (err) {
+      const cut = err instanceof OutputCut;
+      const dropped = isTransient(err);
+      if (cut || dropped) keep = true;
+      const sofar = progress.text();
+      if ((cut || dropped) && json && attempt < MAX_CONTINUATIONS && sofar.length >= 400) {
+        console.warn(`[ai] ${args.step}: ${cut ? "answer reached the output limit" : `connection lost (${describeError(err).slice(0, 120)})`}; continuing from the ${sofar.length} characters written`);
+        await noteResume(args.step, sofar.length);
+        prior = sofar;
+        continue;
+      }
+      throw err;
+    } finally {
+      if (keep) await progress.keep();
+      else await progress.clear();
+    }
+  }
+}
+
+/** How many times one answer may be continued after an output limit or a dropped connection. */
+const MAX_CONTINUATIONS = 3;
+
+/** The answer reached max_tokens; what it wrote is kept and continued. */
+export class OutputCut extends Error {
+  constructor() {
+    super("The response exceeded the maximum output length.");
+  }
+}
+
+/** A network failure, overload or server error mid-answer: worth continuing, not a reason to start again. */
+export function isTransient(err: unknown): boolean {
+  if (err instanceof Anthropic.APIConnectionError) return true;
+  if (err instanceof Anthropic.APIError) return err.status == null || err.status === 429 || err.status >= 500;
+  return err instanceof Error && /terminated|ECONNRESET|socket hang up|overloaded|stream ended|premature close/i.test(err.message);
+}
+
+function describeError(err: unknown) {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Usage of a request that was cut off (stopped or dropped): its input and partial output are still billed. */
+function recordPartialUsage(stream: { currentMessage?: Anthropic.Beta.BetaMessage }, step: string) {
+  const m = stream.currentMessage;
+  if (m?.usage) {
+    try {
+      recordUsage(m.model, m.usage, `${step} (cut off)`);
+    } catch {}
   }
 }
 
@@ -124,6 +174,7 @@ async function streamStructured<S extends z.ZodType>(
   try {
     response = await stream.finalMessage();
   } catch (err) {
+    recordPartialUsage(stream, args.step);
     if (watch.stopped()) {
       await progress.keep();
       throw new StopRequested();
@@ -147,13 +198,16 @@ async function finishStructured<S extends z.ZodType>(
   prior: string | null,
   opts: { batch?: boolean } = {},
 ): Promise<{ data: z.infer<S>; usage: Anthropic.Beta.BetaUsage; model: string }> {
-  checkRegion(response.usage, args.step);
+  // Recorded before the region check: a response served elsewhere is still billed.
   recordUsage(response.model, response.usage, args.step, opts);
+  checkRegion(response.usage, args.step);
   void recordCreditOk().catch(() => {});
   if (response.stop_reason === "refusal") {
     throw new Error("The model declined to analyse these materials. Review the documents and try again.");
   }
   if (response.stop_reason === "max_tokens") {
+    // A live JSON answer is continued from what it wrote (see structuredCallOnce).
+    if (json && !opts.batch) throw new OutputCut();
     throw new Error("The response exceeded the maximum output length. Try again.");
   }
   const written = textOf(response.content);
@@ -277,8 +331,8 @@ async function repairJson<S extends z.ZodType>(schema: S, broken: string, err: u
       },
     ],
   }).finalMessage();
-  checkRegion(response.usage, `${step} (repair)`);
   recordUsage(response.model, response.usage, `${step} (repair)`);
+  checkRegion(response.usage, `${step} (repair)`);
   return parseLenient(schema, looseJson(textOf(response.content)));
 }
 

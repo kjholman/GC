@@ -3,6 +3,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import { extractText as pdfText, getDocumentProxy } from "unpdf";
 import type { Document } from "@prisma/client";
 import { db } from "../db";
+import { env } from "../env";
 import { SCORE_DIMENSIONS, VerificationSchema, type Memo, type Verification } from "./schema";
 import { structuredCall, type ContentBlock } from "./client";
 import { findBannedPhrases } from "./style";
@@ -101,7 +102,8 @@ const norm = (s: string) =>
     .replace(/[‐-―−]/g, "-")
     .replace(/[‘’‚‛′]/g, "'")
     .replace(/[“”„‟″]/g, '"')
-    .replace(/[^a-z0-9%.$µμ\-+'"]+/g, " ")
+    // Hyphens and dashes separate words, so "Phase 1 - completed", "Phase 1, completed" and "IL-6" / "IL 6" match.
+    .replace(/[^a-z0-9%.$µμ+'"]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 
@@ -123,20 +125,44 @@ export function quoteFound(quote: string, haystack: string): boolean {
 
 export function automatedChecks(
   memo: Memo,
-  ctx: { sources: { name: string; text: string }[]; research: string | null; portfolioNames: string[]; precedentNames: string[] },
+  ctx: {
+    sources: { name: string; text: string }[];
+    research: string | null;
+    portfolioNames: string[];
+    precedentNames: string[];
+    /** The other sources the memo may quote: the firm context and analyst instructions, the precedents, the competitor table, the team's note. */
+    firm?: string | null;
+    precedents?: string | null;
+    competitors?: string | null;
+    teamNote?: string | null;
+  },
 ): { issues: Issue[]; quotesVerified: number; sanitized: Memo } {
   const issues: Issue[] = [];
   const add = (i: Omit<Issue, "origin">) => issues.push({ ...i, origin: "automated" });
   const allSource = ctx.sources.map((s) => s.text).join("\n");
   let quotesVerified = 0;
-  const ids = new Set(memo.evidence.map((e) => e.id));
+  const ids = new Set(memo.evidence.map((e) => e.id.trim().toUpperCase()));
+  // Each kind of evidence is checked against the source it claims to quote.
+  const haystack: Partial<Record<(typeof memo.evidence)[number]["sourceType"], string>> = {
+    RESEARCH_BRIEF: ctx.research ?? "",
+    COMPETITOR_SWEEP: `${ctx.research ?? ""}\n${ctx.competitors ?? ""}`,
+    DECK_OR_MATERIALS: `${allSource}\n${ctx.teamNote ?? ""}`,
+    PRECEDENT: `${ctx.precedents ?? ""}\n${ctx.firm ?? ""}`,
+    FIRM_CONTEXT: ctx.firm ?? "",
+  };
+  const everything = [allSource, ctx.research, ctx.firm, ctx.precedents, ctx.competitors, ctx.teamNote].filter(Boolean).join("\n");
 
   for (const e of memo.evidence) {
     if (e.quote) {
       const web = e.sourceType === "RESEARCH_BRIEF" || e.sourceType === "COMPETITOR_SWEEP";
-      const hay = web ? ctx.research ?? "" : e.sourceType === "DECK_OR_MATERIALS" ? allSource : `${allSource}\n${ctx.research ?? ""}`;
-      // Scanned PDFs have no text layer; we can only verify where text exists.
-      const verifiable = web ? !!ctx.research : allSource.trim().length > 200;
+      const hay = haystack[e.sourceType] ?? everything;
+      // Scanned PDFs have no text layer: a quote from one can only be checked by eye.
+      const named = ctx.sources.find((s) => s.name && (e.sourceRef ?? "").toLowerCase().includes(s.name.toLowerCase()));
+      const verifiable = web
+        ? !!ctx.research
+        : e.sourceType === "DECK_OR_MATERIALS"
+          ? (named ? named.text : allSource).trim().length > 200
+          : hay.trim().length > 200;
       if (verifiable) {
         if (quoteFound(e.quote, hay)) quotesVerified++;
         else
@@ -145,7 +171,7 @@ export function automatedChecks(
             excerpt: e.quote,
             problem: "MISQUOTED",
             severity: "HIGH",
-            explanation: `This quote does not appear in ${web ? "the web research notes" : "the submitted materials"} (${e.sourceRef}).`,
+            explanation: `This quote does not appear in ${web ? "the web research notes" : e.sourceType === "DECK_OR_MATERIALS" ? "the submitted materials" : "the source it cites"} (${e.sourceRef}).`,
             correction: "Quote the source exactly, or mark the claim NEEDS_VERIFICATION with no quote.",
           });
       }
@@ -167,7 +193,7 @@ export function automatedChecks(
   const memoText = JSON.stringify({ ...memo, evidence: undefined });
   const ledgerText = JSON.stringify(memo.evidence);
   const urls = new Set([...`${memoText} ${ledgerText}`.matchAll(/https?:\/\/[^\s"'<>)\]]+/g)].map((m) => m[0].replace(/[.,;]+$/, "")));
-  const allowed = `${ctx.research ?? ""}\n${allSource}`;
+  const allowed = everything;
   for (const u of urls) {
     if (!allowed.includes(u) && !allowed.includes(u.replace(/^https?:\/\//, ""))) {
       add({ location: "memo", excerpt: u, problem: "FABRICATED_ENTITY", severity: "HIGH", explanation: "This URL does not appear in the web research or the materials.", correction: "remove" });
@@ -175,10 +201,17 @@ export function automatedChecks(
   }
 
   // Dangling evidence tags.
-  const tags = new Set([...memoText.matchAll(/\[(E\d+)\]/g)].map((m) => m[1]));
+  const tags = new Set([...memoText.matchAll(/\[(E\d+)\]/g)].map((m) => m[1].toUpperCase()));
   const dangling = [...tags].filter((t) => !ids.has(t));
   if (dangling.length) {
     add({ location: "memo", excerpt: dangling.map((d) => `[${d}]`).join(" "), problem: "INTERNAL_INCONSISTENCY", severity: "MEDIUM", explanation: "Evidence tags reference entries that are not in the ledger.", correction: "Add the ledger entries or remove the tags." });
+  }
+  // A score resting on evidence that is not in the ledger rests on nothing that can be checked.
+  for (const s of memo.scorecard ?? []) {
+    const missingIds = (s.evidenceIds ?? []).map((x) => x.replace(/[[\]\s]/g, "").toUpperCase()).filter((x) => x && !ids.has(x));
+    if (missingIds.length) {
+      add({ location: `scorecard ${s.dimension}`, excerpt: missingIds.join(", "), problem: "INTERNAL_INCONSISTENCY", severity: "HIGH", explanation: `The ${s.dimension} score cites evidence entries that are not in the ledger.`, correction: "Cite the entries the score actually rests on, add the missing entries, or revise the score." });
+    }
   }
 
   // Only real Genesys companies and retrieved precedents may be cited.
@@ -196,7 +229,7 @@ export function automatedChecks(
   });
 
   // People: every founder or executive profiled must be named in the materials or research.
-  const corpus = `${allSource}\n${ctx.research ?? ""}`;
+  const corpus = `${allSource}\n${ctx.research ?? ""}\n${ctx.teamNote ?? ""}`;
   const corpusNorm = norm(corpus);
   const canCheckText = corpus.trim().length > 200;
   if (canCheckText) {
@@ -257,6 +290,18 @@ export function automatedChecks(
   if (memo.recommendation === "ADVANCE_TO_DILIGENCE" && (score("Science & Technology") < 7 || score("Genesys Strategic Fit") < 7)) {
     add({ location: "recommendation", excerpt: memo.recommendation, problem: "RULE_VIOLATION", severity: "HIGH", explanation: "Advancing requires Science & Technology ≥ 7 and Genesys Strategic Fit ≥ 7.", correction: "Change the recommendation or justify the scores." });
   }
+  if (memo.recommendation !== "REJECT" && score("Science & Technology") > 0 && score("Science & Technology") <= 4) {
+    add({ location: "recommendation", excerpt: `${memo.recommendation} with Science & Technology ${score("Science & Technology")}`, problem: "RULE_VIOLATION", severity: "HIGH", explanation: "The decision rules require REJECT when Science & Technology scores 4 or less.", correction: "Change the recommendation to REJECT, or revise the Science & Technology score if the evidence supports a higher one." });
+  }
+  const sci = score("Science & Technology");
+  const fit = score("Genesys Strategic Fit");
+  if (sci && fit && ((memo.overallScore >= 60 && Math.min(sci, fit) <= 4) || (memo.overallScore < 40 && Math.min(sci, fit) >= 7))) {
+    add({ location: "overallScore", excerpt: `${memo.overallScore} with Science ${sci}, Fit ${fit}`, problem: "INTERNAL_INCONSISTENCY", severity: "MEDIUM", explanation: "The overall score is far from the Science and Strategic Fit scores, which carry the most weight.", correction: "Revise the overall score, or explain the departure in worthOurTime.rationale." });
+  }
+  const lowConfidence = memo.scorecard.filter((s) => (s.dimension === "Science & Technology" || s.dimension === "Genesys Strategic Fit") && (s as { confidence?: string }).confidence === "LOW");
+  if (memo.conviction === "HIGH" && lowConfidence.length) {
+    add({ location: "conviction", excerpt: `HIGH conviction; low confidence in ${lowConfidence.map((s) => s.dimension).join(" and ")}`, problem: "OVERSTATED_CERTAINTY", severity: "MEDIUM", explanation: "Conviction cannot be higher than the confidence in the scores the call rests on.", correction: "Lower the conviction, or raise the score confidence only if the evidence supports it." });
+  }
   const band = memo.overallScore < 40 ? ["REJECT"] : memo.overallScore < 60 ? ["REJECT", "PENDING_INFO"] : memo.overallScore < 75 ? ["PENDING_INFO", "ADVANCE_TO_DILIGENCE"] : ["ADVANCE_TO_DILIGENCE"];
   if (!band.includes(memo.recommendation)) {
     add({ location: "overallScore", excerpt: `${memo.overallScore} → ${memo.recommendation}`, problem: "INTERNAL_INCONSISTENCY", severity: "LOW", explanation: "Score and recommendation fall outside the usual bands; the rationale must explain why.", correction: "Confirm the departure is explained." });
@@ -287,8 +332,6 @@ export function automatedChecks(
 
 // ─── Independent model fact-check ───────────────────────────────────────────
 
-/** The fact-check's effort. Shared with the memo when they match, so it reads the memo's cached documents. */
-export const FACT_CHECK_EFFORT = "medium" as const;
 
 export async function modelFactCheck(args: {
   memo: Memo;
@@ -297,12 +340,16 @@ export async function modelFactCheck(args: {
   precedentsText: string | null;
   /** The memo's own instructions (analyst profile and firm context): the standard to check against, and a shared cache prefix. */
   system?: Anthropic.Beta.BetaTextBlockParam[];
+  /** What the memo was told about this deal beyond the files: the team's note and instructions, portfolio and earlier-version context, the research plan and file coverage. */
+  context?: string | null;
 }): Promise<Verification> {
   const { data } = await structuredCall({
     schema: VerificationSchema,
     step: "fact-check",
-    effort: FACT_CHECK_EFFORT,
-    maxTokens: 32000,
+    // The same effort as the memo: the checker reasons as carefully as the author, and the
+    // request reads the memo's cached instructions and documents.
+    effort: env.analysisEffort,
+    maxTokens: 64000,
     // JSON mode like the memo: a strict output format would start the cache over.
     mode: "json",
     ...(args.system ? { system: args.system } : {}),
@@ -312,6 +359,7 @@ export async function modelFactCheck(args: {
         type: "text",
         text: [
           VERIFIER_PROMPT,
+          args.context ? `\n## What the memo's author was told about this deal (beyond the files)\nThe team's note and instructions are a valid source and override defaults where they say so; check the memo against them too.\n${args.context}` : "",
           args.research ? `\n## Web research (research brief and competitive sweep notes)\n${args.research}` : "\n## Web research\n(none)",
           args.precedentsText ? `\n${args.precedentsText}` : "",
           "\n## Memo to verify\n```json",
@@ -331,9 +379,19 @@ export function summarise(
   revisions: number,
 ): VerificationReport {
   const issues: Issue[] = [...automated.issues, ...(model?.issues ?? []).map((i) => ({ ...i, origin: "fact-checker" as const }))];
+  const decisionSupported = model?.decisionSupported ?? true;
+  // "The call does not follow from the evidence" is the most serious finding: it is listed as an
+  // issue, so the correction is told about it and acts on it.
+  if (model && !decisionSupported && !issues.some((i) => i.location === "recommendation" && i.problem === "RULE_VIOLATION")) {
+    issues.push({
+      location: "recommendation", excerpt: `${memo.recommendation} (overall score ${memo.overallScore})`, problem: "RULE_VIOLATION", severity: "HIGH",
+      explanation: `The fact-checker found that the recommendation does not follow from the verified evidence and the decision rules: ${model.assessment}`,
+      correction: "Re-apply the decision rules to the verified evidence. Change the recommendation, scores and reasons if they do not follow; if they do, make the reasoning that connects them explicit.",
+      origin: "fact-checker",
+    });
+  }
   const high = issues.filter((i) => i.severity === "HIGH").length;
   const medium = issues.filter((i) => i.severity === "MEDIUM").length;
-  const decisionSupported = model?.decisionSupported ?? true;
   return {
     status: high > 0 || !decisionSupported || !model ? "FAILED" : medium > 0 ? "WARNINGS" : "PASSED",
     claimsChecked: model?.claimsChecked ?? 0,
